@@ -102,3 +102,41 @@ def test_llm_catalog_text(catalog):
     for cid in catalog.command_ids:
         assert cid in text
     assert "red" in text  # 槽位编码出现在白名单中
+
+
+@pytest.mark.parametrize("text", [
+    "请拿起胶棒",
+    "请拿起那个胶棒",
+    "请帮我拿起固体胶",
+    "帮我把胶棒拿起来",
+    "请帮我把那个胶水棒拿起来",
+    "麻烦你拿起胶棒",
+])
+def test_gluestick_without_color(catalog, text):
+    outcome = catalog.match(text)
+    assert outcome is not None
+    assert outcome.command_id == "grasp"
+    assert outcome.params == {"object": "gluestick"}
+    assert outcome.reply
+    assert "{" not in outcome.reply
+    assert "已经拿" not in outcome.reply
+
+
+def test_gluestick_with_color_keeps_both_params(catalog):
+    outcome = catalog.match("请拿起那个红色胶棒")
+    assert outcome.params == {"color": "red", "object": "gluestick"}
+    assert "红色胶棒" in outcome.reply
+
+
+def test_reply_variant_is_stable(catalog):
+    assert catalog.match("请拿起胶棒").reply == catalog.match("请拿起胶棒").reply
+
+
+def test_validate_parse_allows_optional_color(catalog):
+    ok, err = catalog.validate_parse("grasp", {"object": "gluestick"})
+    assert ok, err
+
+
+def test_validate_parse_still_requires_object(catalog):
+    ok, _ = catalog.validate_parse("grasp", {"color": "red"})
+    assert not ok
