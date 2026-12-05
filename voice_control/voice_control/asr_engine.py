@@ -124,6 +124,10 @@ class VadSegmenter:
     def available(self) -> bool:
         return self._vad is not None
 
+    @staticmethod
+    def _segment_samples(segment) -> np.ndarray:
+        return np.asarray(getattr(segment, "samples", segment), dtype=np.float32)
+
     def is_speech_detected(self) -> bool:
         return self._vad is not None and self._vad.is_speech_detected()
 
@@ -134,7 +138,7 @@ class VadSegmenter:
         self._vad.accept_waveform(samples.astype(np.float32))
         segments: List[np.ndarray] = []
         while not self._vad.empty():
-            segments.append(np.asarray(self._vad.front, dtype=np.float32))
+            segments.append(self._segment_samples(self._vad.front))
             self._vad.pop()
         return segments
 
@@ -144,7 +148,7 @@ class VadSegmenter:
         self._vad.flush()
         segments: List[np.ndarray] = []
         while not self._vad.empty():
-            segments.append(np.asarray(self._vad.front, dtype=np.float32))
+            segments.append(self._segment_samples(self._vad.front))
             self._vad.pop()
         return segments
 

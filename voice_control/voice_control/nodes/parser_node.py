@@ -44,6 +44,8 @@ class RosLlmClient:
         self._node.pub_llm_request.publish(json.dumps(
             {"request_id": request_id, "text": text}, ensure_ascii=False))
         if not event.wait(self._timeout):
+            self._pending.pop(request_id, None)
+            self._results.pop(request_id, None)
             return {"ok": False, "error": f"llm timeout {self._timeout}s"}
         result = self._results.pop(request_id, {"ok": False, "error": "no result"})
         self._pending.pop(request_id, None)

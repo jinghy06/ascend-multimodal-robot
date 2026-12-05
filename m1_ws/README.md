@@ -1,7 +1,8 @@
 # M1 视觉感知模块 — ROS 2 工作区（Atlas 200I DK A2）
 
 《M1 视觉感知模块设计与实施文档（Atlas 200I DK A2）》第 4–6 章的代码实现。
-平台：HUAWEI Atlas 200I DK A2（昇腾 310B4）+ Ubuntu 22.04 + ROS 2 Humble + CANN。
+平台：HUAWEI Atlas 200I DK A2（昇腾 310B4）；实测系统为 openEuler 22.03，
+ROS 2 Humble 使用 `/root/resident-integration-20261021/ros` 下的 RoboStack 环境。
 
 ## 目录结构
 
@@ -82,9 +83,10 @@ scripts/run_processor.sh hardware                             # M1+M2 实机统�
 ```
 
 `processor_bringup.launch.py` 默认启用麦克风 ASR，开放语义服务默认关闭。无音频设备时设
-`enable_asr:=false`。队长当前语音包没有 `tts_node`，因此 TTS 默认关闭；只有语音包提供
-`tts_node` 与 `configs/tts.yaml` 时才设置 `enable_tts:=true`，不能把 WAV 生成当作声卡播放。
-物体检测默认 `target_fps:=5.0`，为人体姿态跟随预留 NPU 算力；该调度值仍需在实机复测。
+`enable_asr:=false`。语音包现提供 `tts_node` 与 `configs/tts.yaml`，但 TTS 默认关闭；
+需要时设置 `enable_tts:=true` 并准备 VITS 模型，不能把 WAV 生成当作声卡播放。
+物体检测使用独立 `/camera/image_object` 图像流，默认 `object_publish_fps=2.0` 且
+`target_fps=2.0`，为人体姿态跟随预留 NPU 与序列化算力；组合帧率仍需实机复测。
 
 无硬件仿真会补充 `map → base_link → laser_frame` 静态 TF，可检查 `/m1/follow_target`、
 `/m1/grasp_target` 和 `/m1/laser_goal`。仿真通过不代表真实相机、雷达、导航或机械臂验收通过。
@@ -108,6 +110,8 @@ scripts/run_processor.sh hardware                             # M1+M2 实机统�
   （复现：`python3 m1_ws/scripts/bench_om.py /root/models/yolov8n-pose_640.om [图片]`）
 - 通用检测 OM 已在 ROS 图像链路中检出 4 个人体候选和 bus；红色合成光斑实测质心
   `(599.92, 299.88)`，合成真值为 `(600, 300)`。这些结果不代替真实物体与强光环境验收。
+- 纯视觉跟随使用 `decode_pose_boxes` 跳过关键点解码。PC 合成输出基准中，后处理约从
+  1.03 ms/帧降至 0.15 ms/帧；这只是 CPU 后处理结果，不是 Atlas 整链帧率。
 - pyACL 7.0.RC1 注意：`acl.mdl.get_desc(desc, model_id)` 两参数形式；
   `get_output_data_type` 返回裸 int；`numpy_to_ptr` 不支持 numpy 2.x，须用 `bytes_to_ptr`
 
