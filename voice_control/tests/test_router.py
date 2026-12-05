@@ -40,7 +40,7 @@ def test_rule_hit_skips_llm(catalog):
 
 def test_llm_path_valid(catalog):
     llm = FakeLlm({"ok": True, "task_id": "grasp", "params": {"color": "red", "object": "cup"}})
-    outcome = Router(catalog, llm).route("帮我把红色杯子拿起来")
+    outcome = Router(catalog, llm).route("能不能替我把红色杯子取过来")
     assert outcome.source == "llm"
     assert outcome.ok
     assert outcome.command_id == "grasp"
@@ -74,3 +74,20 @@ def test_fallback_never_routed(catalog):
         payload = __import__("json").loads(outcome.command_json())
         assert payload["ok"] is False
         assert payload["task_id"] == "unknown"
+
+
+def test_llm_path_allows_grasp_without_color(catalog):
+    llm = FakeLlm({"ok": True, "task_id": "grasp", "params": {"object": "gluestick"}})
+    outcome = Router(catalog, llm).route("请拿起那个胶棒")
+    assert outcome.ok
+    assert outcome.command_id == "grasp"
+    assert outcome.params == {"object": "gluestick"}
+
+
+def test_gluestick_rule_never_calls_llm(catalog):
+    llm = FakeLlm()
+    outcome = Router(catalog, llm).route("请拿起那个胶棒")
+    assert outcome.source == "rule"
+    assert outcome.ok
+    assert outcome.params == {"object": "gluestick"}
+    assert llm.calls == 0

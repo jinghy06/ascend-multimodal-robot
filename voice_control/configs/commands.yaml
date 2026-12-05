@@ -27,6 +27,14 @@ slots:
     小盒子: box
     积木: block
     玩偶: doll
+    胶棒: gluestick
+    固体胶: gluestick
+    胶水棒: gluestick
+    橘子: orange
+    橙子: orange
+    桔子: orange
+    苹果: apple
+    方块: block
   location:
     桌子: table
     茶几: teatable
@@ -46,11 +54,16 @@ commands:
   - id: follow_start
     templates: ["跟着我", "跟我走", "开始跟随", "跟随我"]
     params: []
-    reply: "好的，开始跟随。"
+    replies:
+      - "好，我跟着你，慢慢走就行。"
+      - "好的，我来跟着你。"
+      - "没问题，你往前走，我跟着。"
   - id: follow_stop
     templates: ["停止跟随", "别跟了", "不要跟着了"]
     params: []
-    reply: "好的，停止跟随。"
+    replies:
+      - "好，我停止跟随。"
+      - "好的，我不跟着你了。"
   - id: follow_adjust
     templates: ["跟{distance}一点", "跟得{distance}一点", "{distance}一点跟着"]
     params: [distance]
@@ -58,7 +71,9 @@ commands:
   - id: nav_to
     templates: ["去{location}", "到{location}去", "前往{location}", "开去{location}", "开到{location}", "开到{location}去", "到{location}", "移动到{location}"]
     params: [location]
-    reply: "好的，前往{location}。"
+    replies:
+      - "好，我这就去{location}。"
+      - "好的，出发去{location}。"
   - id: nav_cancel
     templates: ["取消导航", "别去了", "停下来别走"]
     params: []
@@ -75,8 +90,26 @@ commands:
       - "把{color}{object}拿起来"
       - "把{color}{object}抓起来"
       - "抓取{color}{object}"
+      - "请抓起{color}{object}"
+      - "请拿起{color}{object}"
+      - "请拿起那个{color}{object}"
+      - "请帮我拿起{color}{object}"
+      - "请帮我拿起那个{color}{object}"
+      - "请把{color}{object}拿起来"
+      - "请把那个{color}{object}拿起来"
+      - "请帮我把{color}{object}拿起来"
+      - "请帮我把那个{color}{object}拿起来"
+      - "帮我拿起{color}{object}"
+      - "帮我拿起那个{color}{object}"
+      - "帮我把{color}{object}拿起来"
+      - "帮我把那个{color}{object}拿起来"
+      - "麻烦你拿起{color}{object}"
     params: [color, object]
-    reply: "好的，去抓{color}{object}。"
+    optional_params: [color]
+    replies:
+      - "好，我这就去抓{color}{object}。"
+      - "好的，我来帮你拿{color}{object}。"
+      - "没问题，我去拿{color}{object}。"
   - id: place
     templates: ["放下", "松手", "放开", "把东西放下"]
     params: []
