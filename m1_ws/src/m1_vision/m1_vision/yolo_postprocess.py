@@ -30,6 +30,17 @@ def to_input_tensor(img_lb):
     return np.ascontiguousarray(tensor)
 
 
+def decode_pose_boxes(output, conf_th=0.5):
+    """仅解码人体框与置信度，供不需要关键点的实时跟随路径使用。"""
+    pred = np.squeeze(output, axis=0) if output.ndim == 3 else output
+    if pred.shape[0] == POSE_CHANNELS:
+        pred = pred.T
+    boxes = pred[:, 0:4]
+    scores = pred[:, 4]
+    keep = scores > conf_th
+    return boxes[keep], scores[keep]
+
+
 def decode_pose_output(output, conf_th=0.5):
     """解析 YOLOv8n-pose 输出 (1, 56, 8400) 或 (56, 8400)。
 

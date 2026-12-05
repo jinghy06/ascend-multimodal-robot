@@ -68,8 +68,10 @@ scripts/run_processor.sh hardware              # M1+M2 统一入口
 ```
 
 参数文件：`m1_ws/src/m1_vision/config/m1_vision.yaml`。
-物体检测默认 `target_fps=5.0`，为人体姿态跟随预留 NPU 算力；限流后的组合帧率仍需实机复测。
-统一入口默认启用 ASR、关闭开放语义和 TTS；队长语音包提供 `tts_node` 后才可开启 TTS。
+物体检测使用独立 `/camera/image_object` 低频流，默认 `object_publish_fps=2.0` 且
+`target_fps=2.0`，为人体姿态跟随预留 NPU 算力；组合帧率仍需实机复测。
+统一入口默认启用 ASR、关闭开放语义和 TTS；语音包已提供 `tts_node`，需要时设置
+`enable_tts:=true` 并准备 VITS 模型，WAV 生成不等于声卡播放。
 无 OM 时推理节点按 ONNX 兜底或空检测保活，但不能据此认定视觉功能通过。
 
 ## 无硬件链路测试

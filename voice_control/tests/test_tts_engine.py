@@ -32,3 +32,8 @@ def test_save_wav_writes_mono_pcm16(tmp_path):
 def test_empty_tts_input_is_rejected():
     with pytest.raises(ValueError):
         TTSEngine(TTSConfig()).synthesize("  ")
+
+
+def test_ros_tts_node_is_importable_without_ros():
+    from voice_control.nodes.tts_node import main
+    assert callable(main)

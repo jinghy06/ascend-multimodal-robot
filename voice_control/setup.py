@@ -33,6 +33,7 @@ setup(
             f"asr_node = {package_name}.nodes.asr_node:main",
             f"llm_service = {package_name}.nodes.llm_service:main",
             f"parser_node = {package_name}.nodes.parser_node:main",
+            f"tts_node = {package_name}.nodes.tts_node:main",
         ],
     },
 )

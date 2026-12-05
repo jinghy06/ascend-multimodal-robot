@@ -122,6 +122,7 @@ colcon build --packages-select voice_control
 ros2 run voice_control asr_node
 ros2 run voice_control llm_service        # 需要 transformers/torch_npu 的环境
 ros2 run voice_control parser_node
+ros2 run voice_control tts_node           # 可选：消费 /voice/reply，需 VITS 模型
 ```
 
 `llm_service` 与另外两个节点可用**不同 Python 环境**运行（ROS topic 跨环境通信），
