@@ -247,3 +247,57 @@ def test_backend_arm_only_response_keeps_base_status_keys():
     assert driver.last_action["x.vel"] == 0.0
     assert driver.last_action["y.vel"] == 0.0
     assert driver.last_action["theta.vel"] == 0.0
+
+
+def test_voice_grasp_trigger_matches_target_and_retry():
+    triggered, ts, last_obj = grasp.match_voice_grasp_trigger(
+        {"timestamp": 100.0, "ok": True, "task_id": "grasp", "params": {"object": "cup"}},
+        "gluestick",
+        last_ts=50.0,
+    )
+    assert not triggered and ts == 100.0 and last_obj == "cup"
+
+    triggered, ts, last_obj = grasp.match_voice_grasp_trigger(
+        {"timestamp": 101.0, "ok": True, "task_id": "grasp", "params": {"object": "gluestick"}},
+        "gluestick",
+        last_ts=ts,
+        last_object=last_obj,
+    )
+    assert triggered and ts == 101.0 and last_obj == "gluestick"
+
+    # Stale timestamp must not retrigger
+    triggered_stale, ts_stale, _ = grasp.match_voice_grasp_trigger(
+        {"timestamp": 101.0, "ok": True, "task_id": "grasp", "params": {"object": "gluestick"}},
+        "gluestick",
+        last_ts=ts,
+        last_object=last_obj,
+    )
+    assert not triggered_stale and ts_stale == 101.0
+
+    # grasp_retry follows last_object == target_class
+    triggered_retry, ts_retry, _ = grasp.match_voice_grasp_trigger(
+        {"timestamp": 105.0, "ok": True, "task_id": "grasp_retry", "params": {}},
+        "gluestick",
+        last_ts=ts_stale,
+        last_object=last_obj,
+    )
+    assert triggered_retry and ts_retry == 105.0
+
+
+def test_voice_stop_command_interrupts_only_newer_stop_tasks():
+    assert not grasp.is_voice_stop_command({"timestamp": 100.0, "ok": True, "task_id": "stop_all"}, after_ts=100.0)
+    assert not grasp.is_voice_stop_command({"timestamp": 102.0, "ok": True, "task_id": "grasp"}, after_ts=100.0)
+    assert not grasp.is_voice_stop_command({"timestamp": 102.0, "ok": False, "task_id": "stop_all"}, after_ts=100.0)
+    assert grasp.is_voice_stop_command({"timestamp": 102.0, "ok": True, "task_id": "stop_all"}, after_ts=100.0)
+    assert grasp.is_voice_stop_command({"timestamp": 103.0, "ok": True, "task_id": "follow_start"}, after_ts=100.0)
+
+
+def test_voice_mode_cli_validation_and_subprocess_builder():
+    with pytest.raises(SystemExit):
+        grasp.parse_args(["--mode", "voice", "--video", "sample.mp4"])
+    args = grasp.parse_args(["--mode", "voice", "--execute", "--max-joint-speed", "5", "--no-search"])
+    cmd = grasp.build_once_subprocess_cmd(args, trigger_ts=123.5, script_path=grasp.Path("atlas_yolo_grasp.py"))
+    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "once"
+    assert "--trigger-ts" in cmd and cmd[cmd.index("--trigger-ts") + 1] == "123.5"
+    assert "--execute" in cmd and "--no-search" in cmd
+    assert cmd[cmd.index("--max-joint-speed") + 1] == "5.0"

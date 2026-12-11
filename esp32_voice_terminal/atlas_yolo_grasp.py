@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -35,6 +36,8 @@ DEFAULT_MODEL = "/root/models/gluestick_yolov8n_640.om"
 DEFAULT_POSES = Path(__file__).with_name("grasp_poses.gluestick.json")
 DEFAULT_LABELS = Path(__file__).with_name("gluestick_labels.txt")
 DEFAULT_M1_VISION_ROOT = Path("/root/ascend-multimodal-robot/m1_ws/src/m1_vision")
+DEFAULT_VOICE_CMD = "/root/so101-lekiwi/last_voice_command.json"
+VOICE_STOP_TASKS = frozenset({"stop_all", "pause", "nav_cancel", "follow_start", "follow_stop", "laser_start"})
 
 
 @dataclass(frozen=True)
@@ -480,8 +483,116 @@ def write_status(path: Path, payload: dict) -> None:
     temporary.replace(path)
 
 
+def read_voice_command(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def match_voice_grasp_trigger(
+    record: dict,
+    target_class: str,
+    last_ts: float,
+    last_object: Optional[str] = None,
+) -> tuple[bool, float, Optional[str]]:
+    """判断语音指令是否应触发本次 YOLO 目标抓取，并更新已处理时间戳与最近目标。"""
+    if not record:
+        return False, last_ts, last_object
+    try:
+        ts = float(record.get("timestamp", 0.0))
+    except (TypeError, ValueError):
+        return False, last_ts, last_object
+    if not math.isfinite(ts) or ts <= last_ts:
+        return False, last_ts, last_object
+    if not record.get("ok"):
+        return False, ts, last_object
+    tid = str(record.get("task_id") or "").strip()
+    params = record.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
+    if tid == "grasp":
+        obj = str(params.get("object") or "").strip()
+        next_object = obj or last_object
+        return obj == target_class, ts, next_object
+    if tid == "grasp_retry":
+        return last_object == target_class, ts, last_object
+    return False, ts, last_object
+
+
+def is_voice_stop_command(record: dict, after_ts: float) -> bool:
+    """检查是否有晚于 trigger_ts 的停止/抢占类语音指令。"""
+    if not record or not record.get("ok"):
+        return False
+    try:
+        ts = float(record.get("timestamp", 0.0))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(ts) or ts <= after_ts:
+        return False
+    return str(record.get("task_id") or "").strip() in VOICE_STOP_TASKS
+
+
+def build_once_subprocess_cmd(
+    args: argparse.Namespace,
+    trigger_ts: float,
+    script_path: Optional[Path] = None,
+) -> list[str]:
+    """构造独立子进程命令，避免同一进程内 pyACL finalize 后无法二次初始化 NPU。"""
+    cmd = [
+        sys.executable,
+        "-u",
+        str(script_path or Path(__file__).resolve()),
+        "--mode",
+        "once",
+        "--model",
+        args.model,
+        "--labels",
+        args.labels,
+        "--poses",
+        args.poses,
+        "--m1-vision-root",
+        args.m1_vision_root,
+        "--camera",
+        str(args.camera),
+        "--target-class",
+        args.target_class,
+        "--target-x-ratio",
+        str(args.target_x_ratio),
+        "--target-bottom-ratio",
+        str(args.target_bottom_ratio),
+        "--confidence",
+        str(args.confidence),
+        "--id",
+        args.id,
+        "--rate",
+        str(args.rate),
+        "--max-joint-speed",
+        str(args.max_joint_speed),
+        "--status-out",
+        args.status_out,
+        "--voice-cmd",
+        args.voice_cmd,
+        "--trigger-ts",
+        str(trigger_ts),
+    ]
+    if args.port:
+        cmd.extend(["--port", args.port])
+    if args.no_search:
+        cmd.append("--no-search")
+    if args.execute:
+        cmd.append("--execute")
+    if args.debug_image:
+        cmd.extend(["--debug-image", args.debug_image])
+    if args.max_frames > 0:
+        cmd.extend(["--max-frames", str(args.max_frames)])
+    return cmd
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="YOLO + LeKiwi 底盘 + SO-101 机械臂视觉抓取")
+    parser.add_argument("--mode", choices=("once", "voice"), default="once", help="once=立即执行单次任务, voice=常驻监听语音指令按需启动")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="自定义 YOLOv8 .om 或 .onnx")
     parser.add_argument("--labels", default=str(DEFAULT_LABELS), help="类别名称文件，每行一类")
     parser.add_argument("--poses", default=str(DEFAULT_POSES), help="五个机械臂航点 JSON")
@@ -501,11 +612,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--status-out", default="yolo_grasp_status.json")
     parser.add_argument("--debug-image", default="", help="可选：周期写入标注图像")
     parser.add_argument("--max-frames", type=int, default=0)
+    parser.add_argument("--voice-cmd", default=DEFAULT_VOICE_CMD, help="voice 模式监听或中途停止检查的语音指令 JSON 路径")
+    parser.add_argument("--poll-interval", type=float, default=0.25, help="voice 模式空闲轮询间隔秒")
+    parser.add_argument("--trigger-ts", type=float, default=0.0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.video and args.execute:
         parser.error("录制视频不能驱动真实机器人；请去掉 --execute")
+    if args.video and args.mode == "voice":
+        parser.error("--mode voice 不能与 --video 同用")
     if args.rate <= 0 or args.max_joint_speed <= 0:
         parser.error("--rate 和 --max-joint-speed 必须大于 0")
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval 必须大于 0")
     if not 0.0 <= args.target_x_ratio <= 1.0 or not 0.0 <= args.target_bottom_ratio <= 1.0:
         parser.error("目标对准比例必须位于 [0, 1]")
     if not 0.0 < args.confidence < 1.0:
@@ -513,8 +631,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
+def run_once(args: argparse.Namespace) -> int:
     cfg = GraspConfig(
         target_class=args.target_class,
         target_x_ratio=args.target_x_ratio,
@@ -542,6 +659,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGINT, handle_stop)
     signal.signal(signal.SIGTERM, handle_stop)
     status_path = Path(args.status_out)
+    voice_cmd_path = Path(args.voice_cmd)
     started = time.monotonic()
     frames = 0
     last_log = 0.0
@@ -559,6 +677,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[GRASP] ready state=SEARCH execute={args.execute} target={args.target_class}", flush=True)
         while running:
             loop_started = time.monotonic()
+            if args.trigger_ts > 0.0 and is_voice_stop_command(read_voice_command(voice_cmd_path), args.trigger_ts):
+                controller.abort("收到语音停止指令，已停止", loop_started)
+                driver.apply(GraspCommand(finished=True, message=controller.message))
+                print(f"[GRASP] {controller.message}", flush=True)
+                break
             ok, frame = capture.read()
             if not ok or frame is None:
                 if args.video:
@@ -639,6 +762,84 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
         )
     return 0
+
+
+def run_voice_daemon(args: argparse.Namespace) -> int:
+    voice_cmd_path = Path(args.voice_cmd)
+    status_path = Path(args.status_out)
+    running = True
+    active_proc: Optional[subprocess.Popen] = None
+
+    def handle_stop(*_):
+        nonlocal running
+        running = False
+        if active_proc is not None and active_proc.poll() is None:
+            active_proc.terminate()
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+
+    try:
+        last_ts = float(read_voice_command(voice_cmd_path).get("timestamp", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        last_ts = 0.0
+    last_object: Optional[str] = None
+
+    write_status(
+        status_path,
+        {"state": "IDLE", "finished": False, "message": "等待语音抓取指令", "execute": args.execute},
+    )
+    print(
+        f"[GRASP] voice daemon ready execute={args.execute} target={args.target_class} voice_cmd={voice_cmd_path}",
+        flush=True,
+    )
+    try:
+        while running:
+            record = read_voice_command(voice_cmd_path)
+            triggered, last_ts, last_object = match_voice_grasp_trigger(
+                record, args.target_class, last_ts, last_object
+            )
+            if triggered:
+                cmd = build_once_subprocess_cmd(args, trigger_ts=last_ts)
+                print(f"[GRASP] voice trigger -> spawning once run for {args.target_class}", flush=True)
+                active_proc = subprocess.Popen(cmd)
+                while running and active_proc.poll() is None:
+                    time.sleep(args.poll_interval)
+                if not running and active_proc.poll() is None:
+                    active_proc.terminate()
+                try:
+                    active_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    active_proc.kill()
+                    active_proc.wait(timeout=2.0)
+                active_proc = None
+                try:
+                    latest_ts = float(read_voice_command(voice_cmd_path).get("timestamp", 0.0) or 0.0)
+                    last_ts = max(last_ts, latest_ts)
+                except (TypeError, ValueError):
+                    pass
+                if running:
+                    write_status(
+                        status_path,
+                        {"state": "IDLE", "finished": False, "message": "等待语音抓取指令", "execute": args.execute},
+                    )
+            time.sleep(args.poll_interval)
+    finally:
+        if active_proc is not None and active_proc.poll() is None:
+            active_proc.terminate()
+            try:
+                active_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                active_proc.kill()
+                active_proc.wait(timeout=2.0)
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.mode == "voice":
+        return run_voice_daemon(args)
+    return run_once(args)
 
 
 if __name__ == "__main__":

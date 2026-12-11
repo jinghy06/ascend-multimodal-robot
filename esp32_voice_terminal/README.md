@@ -165,6 +165,8 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 bash m1_ws/scripts/atc_convert.sh gluestick.onnx /root/models/gluestick_yolov8n_640
 ```
 
+> **重要**：板上驱动 `23.0.rc3` 必须使用 `/usr/local/Ascend/ascend-toolkit/set_env.sh`（**CANN 7.0.RC1**）编译 `.om`，实测纯 NPU 约 **15.2 ms**（端到端 **35.5~36.9 FPS**）。若误用 `/opt/Ascend/ascend-toolkit/set_env.sh`（CANN 8.0.RC2）转换，同模型会退化到约 **411 ms**（2.35 FPS）。
+
 ### 无电机与实机运行
 
 先用录制视频或仅相机运行，确认检测框、目标对准点和状态切换：
@@ -182,6 +184,16 @@ python esp32_voice_terminal/atlas_yolo_grasp.py \
 python esp32_voice_terminal/atlas_yolo_grasp.py \
   --model /root/models/gluestick_yolov8n_640.om \
   --execute --max-joint-speed 5
+```
+
+如需由 ESP32 语音（「请拿起胶棒」等）按需触发，可使用 `--mode voice` 监听 `/root/so101-lekiwi/last_voice_command.json`（空闲时 0 NPU/相机占用，每次触发以独立子进程执行并支持 `stop_all` 中途急停）：
+
+```bash
+# 无电机干跑监听
+python esp32_voice_terminal/atlas_yolo_grasp.py --mode voice
+
+# 实机低速监听（确认校准与安全条件后再开启）
+python esp32_voice_terminal/atlas_yolo_grasp.py --mode voice --execute --max-joint-speed 5
 ```
 
 前视对准点默认 `x=0.20`、目标框底边 `y=0.61`，来自已有示教统计；改变相机或机械臂安装后必须通过
