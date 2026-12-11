@@ -32,7 +32,7 @@ def main() -> None:
         print(f"[llm] 设备: {llm._device}")
 
     router = Router(catalog, llm=llm)
-    print("输入中文指令（回车解析，q 退出）。纯规则模式只认 20 条预定义指令。")
+    print("输入中文指令（回车解析，q 退出）。纯规则模式支持 20 类任务及其预置自然说法。")
     while True:
         try:
             text = input("> ").strip()

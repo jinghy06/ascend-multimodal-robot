@@ -98,8 +98,9 @@ class YoloNpuNode(Node):
         output = self._infer(yp.to_input_tensor(img_lb)) if self.model is not None else None
         if output is not None:
             boxes, scores, kpts = yp.decode_pose_output(output, self.conf_th)
-            keep = yp.nms(yp.cxcywh_to_xyxy(boxes), scores, self.nms_th, self.max_det)
-            boxes_xyxy = yp.cxcywh_to_xyxy(boxes)[keep]
+            boxes_xyxy = yp.cxcywh_to_xyxy(boxes)
+            keep = yp.nms(boxes_xyxy, scores, self.nms_th, self.max_det)
+            boxes_xyxy = boxes_xyxy[keep]
             boxes_xyxy, kpts = yp.scale_back(
                 boxes_xyxy, kpts[keep], ratio, dwdh, frame.shape)
             for i in range(len(boxes_xyxy)):

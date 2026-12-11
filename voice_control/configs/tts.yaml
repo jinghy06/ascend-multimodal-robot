@@ -1,0 +1,7 @@
+model_path: models/vits-zh-hf-fanchen-C
+provider: cpu
+num_threads: 2
+speed: 1.0
+sid: 0
+play: false
+output_dir: outputs/tts

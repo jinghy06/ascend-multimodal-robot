@@ -465,14 +465,14 @@ class NpuPoseDetector:
     def detect(self, frame_bgr: np.ndarray) -> list[PersonBox]:
         img_lb, ratio, dwdh = self._yp.letterbox(frame_bgr, self.input_size)
         output = self.model.infer(self._yp.to_input_tensor(img_lb))[0]
-        boxes, scores, kpts = self._yp.decode_pose_output(output, self.conf_threshold)
+        boxes, scores = self._yp.decode_pose_boxes(output, self.conf_threshold)
         if len(boxes) == 0:
             return []
         xyxy = self._yp.cxcywh_to_xyxy(boxes)
         keep = self._yp.nms(xyxy, scores, self.nms_threshold, max_det=10)
         if len(keep) == 0:
             return []
-        scaled_boxes, _ = self._yp.scale_back(xyxy[keep], kpts[keep], ratio, dwdh, frame_bgr.shape)
+        scaled_boxes, _ = self._yp.scale_back(xyxy[keep], None, ratio, dwdh, frame_bgr.shape)
         kept_scores = scores[keep]
         return [
             PersonBox(
