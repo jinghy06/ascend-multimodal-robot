@@ -128,3 +128,64 @@ USB ECM/RNDIS 将基于乐鑫 USB Device/ESP-IoT-Bridge 单独集成，再与音
 - [Arduino ESP32 I2S API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/i2s.html)
 - [ESP32-S3 USB Device](https://docs.espressif.com/projects/esp-usb/en/latest/esp32s3/usb_device.html)
 - [ESP-IoT-Bridge](https://documentation.espressif.com/esp-iot-bridge/master/components/iot_bridge/User_Guide.md)
+
+## YOLO 视觉抓取（实验性）
+
+`atlas_yolo_grasp.py` 将前视 YOLO 检测、LeKiwi 底盘接近和 SO-101 固定航点抓取串成状态机：
+`SEARCH → APPROACH → PREGRASP → GRASP → CLOSE → LIFT`。目标丢失、状态超时和进程退出都会停止底盘；
+底盘仅在机械臂处于 `home` 且已到位时运动。关节命令同时受实际反馈、每周期增量和 LeRobot 二次限幅约束；
+目标短暂丢失会重新累计稳定帧，过近时低速后退，抓取前目标丢失或明显偏离会终止任务。
+程序默认不连接电机，只有显式 `--execute` 才驱动真实机器人。
+`grasp_poses.gluestick.json` 是 21 条胶棒示教的统计航点，不是经过运动学校准的通用抓取位姿。
+
+### YOLO 是否需要训练
+
+胶棒不属于 COCO 80 类，现有 `yolov8n_640.om` 只能用于其他已包含类别的实验，不能可靠地区分胶棒。
+应使用现场前视图片训练单类别 `gluestick` 检测模型。可从现有视频每隔 5～10 帧抽图，首轮标注约
+300～500 张，覆盖不同位置、遮挡、光照和背景；按 episode 划分训练/验证集，避免同一视频的相邻帧同时进入两边。
+训练集加入不含胶棒的负样本，标注框应覆盖整根胶棒而不是局部黄色区域。
+
+在独立 YOLO 环境训练并导出 ONNX，不要改变 Atlas 推理环境：
+
+```bash
+yolo detect train model=yolov8n.pt data=gluestick.yaml imgsz=640 epochs=100
+yolo export model=runs/detect/train/weights/best.pt format=onnx imgsz=640 opset=12 simplify=True
+```
+
+`gluestick.yaml` 的类别顺序必须是一行一个类别的 `gluestick_labels.txt` 所对应的顺序。将 ONNX 传到 Atlas 后：
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+bash m1_ws/scripts/atc_convert.sh gluestick.onnx /root/models/gluestick_yolov8n_640
+```
+
+### 无电机与实机运行
+
+先用录制视频或仅相机运行，确认检测框、目标对准点和状态切换：
+
+```bash
+python esp32_voice_terminal/atlas_yolo_grasp.py \
+  --model /root/models/gluestick_yolov8n_640.om \
+  --max-frames 100 --debug-image outputs/yolo_grasp_debug.jpg
+```
+
+也可在电脑使用 `.onnx` 加 `--video sample.mp4`；录制视频禁止与 `--execute` 同用。实机首次测试需清空周围区域、
+保持急停可用、有人近距离监护，使用现有校准 ID，并降低关节速度：
+
+```bash
+python esp32_voice_terminal/atlas_yolo_grasp.py \
+  --model /root/models/gluestick_yolov8n_640.om \
+  --execute --max-joint-speed 5
+```
+
+前视对准点默认 `x=0.20`、目标框底边 `y=0.61`，来自已有示教统计；改变相机或机械臂安装后必须通过
+`--target-x-ratio`、`--target-bottom-ratio` 和航点 JSON 重新标定。`LIFT` 完成只表示机械臂抬升，
+程序不会将其伪报为抓取成功。
+
+### 当前验证边界
+
+新增逻辑及既有底盘/视觉回归共 53 项测试通过，包含电机卡住、检测闪烁、目标偏离和清理异常等故障注入。
+独立代码复核确认反馈限速与稳定计数缺陷已修复。21 条真实示教前视视频已进行开环回放：
+使用黄色分割代替 YOLO、理想化机械臂到位后，6 条进入并完成状态机；抽帧确认触发框位于胶棒，
+但部分只覆盖局部，且代理检测平均覆盖率仅 42.55%。回放不会改变原视频中的机器人状态，因此这些数字
+不是 YOLO 准确率、闭环成功率或真机抓取成功率。实际可靠性仍需自定义模型验证和低速真机测试。

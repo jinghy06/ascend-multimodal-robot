@@ -47,9 +47,11 @@ def decode_pose_output(output, conf_th=0.5):
 
 
 def decode_detection_output(output, conf_th=0.5):
-    """解析 YOLOv8 检测输出 (1, 84, 8400)，返回框、类别分数和类别编号。"""
+    """解析 YOLOv8 检测输出 (1, 4 + num_classes, N)，返回框、类别分数和类别编号。"""
     pred = np.squeeze(output, axis=0) if output.ndim == 3 else output
-    if pred.shape[0] == 84:
+    if pred.ndim != 2 or min(pred.shape) < 5:
+        raise ValueError(f"invalid YOLOv8 detection output shape: {pred.shape}")
+    if pred.shape[0] < pred.shape[1]:
         pred = pred.T
     boxes = pred[:, 0:4]
     class_scores = pred[:, 4:]

@@ -1,0 +1,42 @@
+{
+  "home": {
+    "arm_shoulder_pan.pos": -15.43,
+    "arm_shoulder_lift.pos": -13.36,
+    "arm_elbow_flex.pos": 14.37,
+    "arm_wrist_flex.pos": 81.10,
+    "arm_wrist_roll.pos": 2.51,
+    "arm_gripper.pos": 22.63
+  },
+  "pregrasp": {
+    "arm_shoulder_pan.pos": -16.66,
+    "arm_shoulder_lift.pos": 54.24,
+    "arm_elbow_flex.pos": -29.93,
+    "arm_wrist_flex.pos": 66.77,
+    "arm_wrist_roll.pos": 2.24,
+    "arm_gripper.pos": 30.37
+  },
+  "grasp": {
+    "arm_shoulder_pan.pos": -17.19,
+    "arm_shoulder_lift.pos": 50.73,
+    "arm_elbow_flex.pos": -32.40,
+    "arm_wrist_flex.pos": 78.81,
+    "arm_wrist_roll.pos": 2.15,
+    "arm_gripper.pos": 30.37
+  },
+  "close": {
+    "arm_shoulder_pan.pos": -17.19,
+    "arm_shoulder_lift.pos": 50.73,
+    "arm_elbow_flex.pos": -32.40,
+    "arm_wrist_flex.pos": 78.81,
+    "arm_wrist_roll.pos": 2.15,
+    "arm_gripper.pos": 1.59
+  },
+  "lift": {
+    "arm_shoulder_pan.pos": -17.27,
+    "arm_shoulder_lift.pos": -60.22,
+    "arm_elbow_flex.pos": 39.43,
+    "arm_wrist_flex.pos": 77.41,
+    "arm_wrist_roll.pos": 9.10,
+    "arm_gripper.pos": 0.84
+  }
+}
