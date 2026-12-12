@@ -6,6 +6,9 @@
 （通常在 /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/acl/）。
 """
 
+import atexit
+import threading
+
 import numpy as np
 
 try:
@@ -21,6 +24,30 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 
 # ACL 错误码检查
 ACL_SUCCESS = 0
+_ACL_LOCK = threading.Lock()
+_ACL_INITIALIZED = False
+
+
+def _ensure_acl_init():
+    global _ACL_INITIALIZED
+    with _ACL_LOCK:
+        if not _ACL_INITIALIZED:
+            _check(acl.init(), "acl.init")
+            _ACL_INITIALIZED = True
+
+
+def _atexit_acl_finalize():
+    global _ACL_INITIALIZED
+    with _ACL_LOCK:
+        if _ACL_INITIALIZED and acl is not None:
+            try:
+                acl.finalize()
+            except Exception:
+                pass
+            _ACL_INITIALIZED = False
+
+
+atexit.register(_atexit_acl_finalize)
 
 
 def _check(ret, what):
@@ -35,7 +62,8 @@ class OmModel:
         if not ACL_AVAILABLE:
             raise RuntimeError("pyACL 不可用：请在 Atlas 200I DK A2 上 source CANN 环境后运行")
         self.device_id = device_id
-        _check(acl.init(), "acl.init")
+        self._closed = False
+        _ensure_acl_init()
         _check(acl.rt.set_device(device_id), "acl.rt.set_device")
         self.context, ret = acl.rt.create_context(device_id)
         _check(ret, "acl.rt.create_context")
@@ -106,6 +134,9 @@ class OmModel:
         return results
 
     def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         try:
             for dataset in (self.input_dataset, self.output_dataset):
                 num, _ = acl.mdl.get_dataset_num_buffers(dataset)
@@ -121,6 +152,5 @@ class OmModel:
             acl.mdl.destroy_desc(self.desc)
             acl.rt.destroy_context(self.context)
             acl.rt.reset_device(self.device_id)
-            acl.finalize()
         except Exception:  # noqa: BLE001 - 析构阶段不抛异常
             pass
