@@ -165,11 +165,13 @@ class AsrPipeline:
         asr: StreamingAsrEngine,
         vad: Optional[VadSegmenter] = None,
         max_record_sec: float = 6.0,
+        post_speech_silence_sec: float = 0.15,
     ):
         self.kws = kws
         self.asr = asr
         self.vad = vad
         self.max_record_samples = int(max_record_sec * asr.sample_rate)
+        self.post_speech_silence_samples = max(0, int(post_speech_silence_sec * asr.sample_rate))
         self.state = self.LISTENING
         self._stream = None
         self._recorded = 0
@@ -186,40 +188,50 @@ class AsrPipeline:
                 self._start_recording()
             return events
 
-        # RECORDING
+        # RECORDING: feed ASR in real time so partial subtitles & encoder work stream during speech.
         self._recorded += len(samples)
+        self.asr.accept(self._stream, samples)
+        self.asr.decode(self._stream)
+        text = self.asr.partial_text(self._stream)
+        if text:
+            events.append({"type": "partial", "text": text})
+
         if self.vad is not None and self.vad.available:
-            for segment in self.vad.feed(samples):
+            segs = self.vad.feed(samples)
+            if self.vad.is_speech_detected() or segs or text:
                 self._speech_seen = True
-                self._silence_samples = 0
-                self.asr.accept(self._stream, segment)
-                self.asr.decode(self._stream)
-            if self._stream is not None:
-                text = self.asr.partial_text(self._stream)
-                if text:
-                    events.append({"type": "partial", "text": text})
             if self._speech_seen and not self.vad.is_speech_detected():
                 self._silence_samples += len(samples)
-                if self._silence_samples > 0.6 * self.asr.sample_rate:
+                if segs or self._silence_samples > self.post_speech_silence_samples:
                     events.extend(self._finalize())
             else:
                 self._silence_samples = 0
-        else:
-            # 无 VAD：固定窗口，达到 max_record_sec 直接 finalize
-            self.asr.accept(self._stream, samples)
-            self.asr.decode(self._stream)
-            text = self.asr.partial_text(self._stream)
-            if text:
-                events.append({"type": "partial", "text": text})
 
-        if self._recorded >= self.max_record_samples:
+        if self.state == self.RECORDING and self._recorded >= self.max_record_samples:
             events.extend(self._finalize())
         return events
 
     # ------------------------------------------------------------------ #
     def _start_recording(self) -> None:
+        if self.vad is not None and self.vad.available:
+            self.vad.flush()
         self.state = self.RECORDING
         self._stream = self.asr.new_stream()
+        self._recorded = 0
+        self._speech_seen = False
+        self._silence_samples = 0
+
+    def cancel_recording(self) -> None:
+        """Abort current ASR recording without emitting a final transcript."""
+        if self.vad is not None and self.vad.available:
+            self.vad.flush()
+        if self._stream is not None:
+            try:
+                self.asr.finalize(self._stream)
+            except Exception:
+                pass
+        self._stream = None
+        self.state = self.LISTENING
         self._recorded = 0
         self._speech_seen = False
         self._silence_samples = 0
@@ -227,8 +239,7 @@ class AsrPipeline:
     def _finalize(self) -> List[Dict]:
         events: List[Dict] = []
         if self.vad is not None and self.vad.available:
-            for segment in self.vad.flush():
-                self.asr.accept(self._stream, segment)
+            self.vad.flush()
         text = self.asr.finalize(self._stream) if self._stream is not None else ""
         self._stream = None
         self.state = self.LISTENING

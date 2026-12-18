@@ -321,7 +321,7 @@ class LeKiwiGraspDriver:
             port = self.port or find_ch343_port()
             if not port:
                 raise RuntimeError("未找到 LeKiwi CH343 串口")
-            self.robot = LeKiwi(make_robot_config(port, self.robot_id))
+            self.robot = LeKiwi(make_robot_config(port, self.robot_id, disable_torque_on_disconnect=False))
             self.robot.config.max_relative_target = max(1, int(math.ceil(self.max_joint_step)))
             configure_bus_retries(self.robot)
             ensure_calibration(self.robot, calibrate=False)
@@ -478,6 +478,7 @@ class YoloObjectDetector:
 
 def write_status(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {**payload, "timestamp": payload.get("timestamp") or time.time()}
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     temporary.replace(path)

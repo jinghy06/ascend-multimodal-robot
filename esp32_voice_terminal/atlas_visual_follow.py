@@ -38,6 +38,37 @@ def read_json(path, default):
         return default
 
 
+class _MtimeJsonCache:
+    """Only re-reads and parses a JSON file when its (mtime_ns, size) changes."""
+
+    def __init__(self, path: str | Path, default=None):
+        self.path = Path(path)
+        self.default = default
+        self._sig: tuple[int, int] | None = None
+        self._value = default
+
+    def read(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._sig = None
+            return self.default
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig == self._sig:
+            return self._value
+        val = read_json(self.path, self.default)
+        self._sig = sig
+        self._value = val
+        return val
+
+
+_LASER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+_LASER_LOWER_1 = np.array([0, 120, 150], dtype=np.uint8)
+_LASER_UPPER_1 = np.array([10, 255, 255], dtype=np.uint8)
+_LASER_LOWER_2 = np.array([170, 120, 150], dtype=np.uint8)
+_LASER_UPPER_2 = np.array([180, 255, 255], dtype=np.uint8)
+
+
 def write_json(path, payload):
     path = Path(path)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -222,12 +253,18 @@ def detect_laser_spot(
     返回 (u, v, strength) 或 None。
     """
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    m1 = cv2.inRange(hsv, np.array([0, sat_min, val_min]), np.array([10, 255, 255]))
-    m2 = cv2.inRange(hsv, np.array([170, sat_min, val_min]), np.array([180, 255, 255]))
+    if sat_min == 120 and val_min == 150:
+        l1, u1, l2, u2 = _LASER_LOWER_1, _LASER_UPPER_1, _LASER_LOWER_2, _LASER_UPPER_2
+    else:
+        l1 = np.array([0, sat_min, val_min], dtype=np.uint8)
+        u1 = np.array([10, 255, 255], dtype=np.uint8)
+        l2 = np.array([170, sat_min, val_min], dtype=np.uint8)
+        u2 = np.array([180, 255, 255], dtype=np.uint8)
+    m1 = cv2.inRange(hsv, l1, u1)
+    m2 = cv2.inRange(hsv, l2, u2)
     mask = cv2.bitwise_or(m1, m2)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _LASER_KERNEL)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _LASER_KERNEL)
 
     val_channel = hsv[:, :, 2]
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -250,9 +287,10 @@ def detect_laser_spot(
         total = float(roi_val.sum())
         if total <= 0.0:
             continue
-        ys, xs = np.mgrid[y : y + h, x : x + w]
-        u = float((roi_val * xs).sum() / total)
-        v = float((roi_val * ys).sum() / total)
+        col_sum = roi_val.sum(axis=0)
+        row_sum = roi_val.sum(axis=1)
+        u = float(x + np.dot(col_sum, np.arange(w, dtype=np.float32)) / total)
+        v = float(y + np.dot(row_sum, np.arange(h, dtype=np.float32)) / total)
         peak = float(roi_val.max())
         if peak > best_peak:
             best_peak = peak
@@ -345,7 +383,7 @@ class FollowController:
             self.mode = "idle"
             self.reset_motion()
             return None
-        if task_id in ("stop_all", "pause", "grasp", "place", "grasp_retry", "arm_reset", "arm_fold"):
+        if task_id in ("stop_all", "pause", "grasp", "place", "grasp_retry", "arm_reset", "arm_fold", "arm_relax", "arm_enable"):
             if task_id != "pause":
                 self.last_active_mode = None
             self.mode = "idle"
@@ -465,14 +503,24 @@ class NpuPoseDetector:
     def detect(self, frame_bgr: np.ndarray) -> list[PersonBox]:
         img_lb, ratio, dwdh = self._yp.letterbox(frame_bgr, self.input_size)
         output = self.model.infer(self._yp.to_input_tensor(img_lb))[0]
-        boxes, scores = self._yp.decode_pose_boxes(output, self.conf_threshold)
+        if hasattr(self._yp, "decode_pose_boxes"):
+            boxes, scores = self._yp.decode_pose_boxes(output, self.conf_threshold)
+            kpts = None
+        else:
+            boxes, scores, kpts = self._yp.decode_pose_output(output, self.conf_threshold)
         if len(boxes) == 0:
             return []
         xyxy = self._yp.cxcywh_to_xyxy(boxes)
         keep = self._yp.nms(xyxy, scores, self.nms_threshold, max_det=10)
         if len(keep) == 0:
             return []
-        scaled_boxes, _ = self._yp.scale_back(xyxy[keep], None, ratio, dwdh, frame_bgr.shape)
+        scaled_boxes, _ = self._yp.scale_back(
+            xyxy[keep],
+            kpts[keep] if kpts is not None else None,
+            ratio,
+            dwdh,
+            frame_bgr.shape,
+        )
         kept_scores = scores[keep]
         return [
             PersonBox(
@@ -512,7 +560,7 @@ class LeKiwiBaseDriver:
         port = self.port or find_ch343_port()
         if not port:
             raise RuntimeError("未找到 LeKiwi 舵机串口 (CH343)")
-        robot = LeKiwi(make_robot_config(port, self.robot_id))
+        robot = LeKiwi(make_robot_config(port, self.robot_id, disable_torque_on_disconnect=False))
         configure_bus_retries(robot)
         ensure_calibration(robot, calibrate=False)
         robot.connect(calibrate=False)
@@ -561,11 +609,21 @@ def send_esp_tts(text: str, host: str = "127.0.0.1", port: int = 5007) -> None:
         sock.close()
 
 
+_PROC_BUSY_CACHE: tuple[float, bool] = (0.0, False)
+
+
 def _is_gamepad_running() -> bool:
-    """检查 so101_lekiwi_gamepad.py 是否正在占用底盘串口。"""
+    """检查手柄/主臂/YOLO抓取进程是否正在占用底盘串口（带 0.5s TTL 缓存）。"""
+    global _PROC_BUSY_CACHE
+    now = time.monotonic()
+    if now - _PROC_BUSY_CACHE[0] < 0.5:
+        return _PROC_BUSY_CACHE[1]
     proc_root = Path("/proc")
     if not proc_root.is_dir():
+        _PROC_BUSY_CACHE = (now, False)
         return False
+    busy_scripts = ("so101_lekiwi_gamepad.py", "atlas_leader_host.py", "atlas_yolo_grasp.py")
+    busy = False
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -573,15 +631,52 @@ def _is_gamepad_running() -> bool:
             cmdline = (entry / "cmdline").read_text(errors="ignore")
         except OSError:
             continue
-        if "so101_lekiwi_gamepad.py" in cmdline:
-            return True
-    return False
+        if any(name in cmdline for name in busy_scripts):
+            busy = True
+            break
+    _PROC_BUSY_CACHE = (now, busy)
+    return busy
+
+
+def _is_bus_busy(
+    work_dir: Path,
+    *,
+    vla_cache: Optional[_MtimeJsonCache] = None,
+    arm_cache: Optional[_MtimeJsonCache] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> str | None:
+    """检查其他控制进程或常驻任务是否正在使用串口；等待短时机械臂动作完成（可被立即中断）。"""
+    if _is_gamepad_running():
+        return "请先关闭手柄或主臂遥控"
+    vla_st = vla_cache.read() if vla_cache is not None else read_json(work_dir / "vla_status.json", {})
+    if isinstance(vla_st, dict) and vla_st.get("state") == "running":
+        return "正在执行抓取任务"
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if should_abort is not None and should_abort():
+            return "已取消"
+        arm_st = arm_cache.read() if arm_cache is not None else read_json(work_dir / "arm_status.json", {})
+        if not isinstance(arm_st, dict) or arm_st.get("state") != "moving":
+            break
+        time.sleep(0.03)
+    return None
+
+
+def _resolve_front_camera_index(requested: int) -> int:
+    if requested >= 0:
+        return requested
+    try:
+        from atlas_demo_recorder import resolve_camera_index
+
+        return resolve_camera_index("front")
+    except Exception:
+        return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Atlas 无激光雷达纯视觉跟随（NPU 人体跟随 + 红点指引）")
     parser.add_argument("--mode", choices=("voice", "person", "laser"), default="voice", help="启动模式：voice=常驻等待语音指令, person=立即人体跟随, laser=立即红点跟随")
-    parser.add_argument("--camera", type=int, default=0, help="前视摄像头 V4L2 索引（默认 0）")
+    parser.add_argument("--camera", type=int, default=-1, help="前视摄像头 V4L2 索引（默认 -1=按 USB VID:PID 自动识别）")
     parser.add_argument("--model", default=str(DEFAULT_MODEL_PATH), help="YOLOv8n-pose OM 模型路径")
     parser.add_argument("--m1-vision-root", default=str(DEFAULT_M1_VISION_ROOT), help="m1_vision 源码目录")
     parser.add_argument("--port", default=None, help="LeKiwi 舵机串口（留空自动查找 CH343）")
@@ -609,7 +704,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     voice_cmd_path = Path(args.voice_cmd)
     status_path = Path(args.status_out)
-    last_cmd_ts = float(read_json(voice_cmd_path, {}).get("timestamp", 0.0))
+    voice_cache = _MtimeJsonCache(voice_cmd_path, {})
+    vla_cache = _MtimeJsonCache(voice_cmd_path.parent / "vla_status.json", {})
+    arm_cache = _MtimeJsonCache(voice_cmd_path.parent / "arm_status.json", {})
+    last_cmd_ts = float(voice_cache.read().get("timestamp", 0.0))
 
     detector: Optional[NpuPoseDetector] = None
     capture = None
@@ -621,6 +719,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
+
+    def _poll_voice_switch() -> bool:
+        nonlocal last_cmd_ts
+        if args.mode != "voice":
+            return False
+        rec = voice_cache.read()
+        if not isinstance(rec, dict):
+            return False
+        ts = float(rec.get("timestamp", 0.0))
+        if ts <= last_cmd_ts:
+            return False
+        last_cmd_ts = ts
+        prev_mode = controller.mode
+        controller.apply_voice_command(rec)
+        if controller.mode != prev_mode:
+            print(f"[FOLLOW] Voice switch: {prev_mode} -> {controller.mode} (task={rec.get('task_id')})", flush=True)
+            if controller.mode == "idle":
+                _release_hw()
+                write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": None})
+            return True
+        return False
 
     def _release_hw(release_npu: bool = True):
         nonlocal capture, detector
@@ -637,19 +756,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     def _ensure_hw(need_npu: bool) -> bool:
         nonlocal capture, detector
         if not args.dry_run and not driver.connected:
-            if _is_gamepad_running():
-                print("[FOLLOW] Gamepad process is active; cannot claim servo bus", flush=True)
-                send_esp_tts("请先关闭手柄遥控")
+            busy_reason = _is_bus_busy(
+                voice_cmd_path.parent,
+                vla_cache=vla_cache,
+                arm_cache=arm_cache,
+                should_abort=lambda: (not running) or (_poll_voice_switch() and controller.mode == "idle"),
+            )
+            if busy_reason:
+                print(f"[FOLLOW] Servo bus busy ({busy_reason}); cannot claim servo bus", flush=True)
+                if busy_reason != "已取消":
+                    send_esp_tts(busy_reason)
                 return False
             driver.connect()
             print(f"[FOLLOW] LeKiwi connected (id={args.id})", flush=True)
         if capture is None:
-            cap = open_front_camera(args.camera, width=cfg.frame_width, height=cfg.frame_height, fps=15)
+            cam_idx = _resolve_front_camera_index(args.camera)
+            cap = open_front_camera(cam_idx, width=cfg.frame_width, height=cfg.frame_height, fps=15)
             if not cap.isOpened():
                 cap.release()
-                raise RuntimeError(f"无法打开摄像头 /dev/video{args.camera}")
+                raise RuntimeError(f"无法打开摄像头 /dev/video{cam_idx}")
             capture = cap
-            print(f"[FOLLOW] Camera /dev/video{args.camera} opened", flush=True)
+            print(f"[FOLLOW] Camera /dev/video{cam_idx} opened", flush=True)
         if need_npu and detector is None:
             detector = NpuPoseDetector(Path(args.model), Path(args.m1_vision_root))
             print(f"[FOLLOW] NPU YOLOv8n-pose ready: {args.model}", flush=True)
@@ -664,22 +791,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     try:
         while running:
             t0 = time.monotonic()
-            # 1. 轮询语音指令
-            if args.mode == "voice":
-                rec = read_json(voice_cmd_path, {})
-                ts = float(rec.get("timestamp", 0.0))
-                if ts > last_cmd_ts:
-                    last_cmd_ts = ts
-                    prev_mode = controller.mode
-                    controller.apply_voice_command(rec)
-                    if controller.mode != prev_mode:
-                        print(f"[FOLLOW] Voice switch: {prev_mode} -> {controller.mode} (task={rec.get('task_id')})", flush=True)
-                        if controller.mode == "idle":
-                            _release_hw()
-                            write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": None})
+            # 1. 轮询语音指令（mtime 缓存，零无谓磁盘读）
+            _poll_voice_switch()
 
             if controller.mode == "idle":
-                time.sleep(0.15)
+                time.sleep(0.03)
                 continue
 
             # 2. 按需打开硬件与 NPU

@@ -1,3 +1,6 @@
 n ǐ h ǎo x iǎo ch ē @你好小车
 x iǎo ch ē x iǎo ch ē @小车小车
 n ǐ h ǎo x iǎo zh ù @你好小助
+x iǎo ch ē t íng x ià @小车停下
+x iǎo ch ē j í t íng @小车急停
+x iǎo ch ē x iè l ì @小车卸力

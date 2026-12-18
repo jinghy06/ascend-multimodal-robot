@@ -2,17 +2,83 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlparse
 
 from atlas_demo_recorder import DemoCommandManager, is_valid_episode_dir, read_json, write_json
 
-STOP_INTERRUPT_COMMANDS = frozenset({"stop_all", "follow_stop", "nav_cancel", "pause"})
+STOP_INTERRUPT_COMMANDS = frozenset({"stop_all", "follow_stop", "nav_cancel", "pause", "laser_stop"})
+
+DIRECT_WAKE_COMMANDS = {
+    "小车停下": "stop_all",
+    "小车急停": "stop_all",
+    "小车卸力": "arm_relax",
+}
+
+UNSUPPORTED_NAV_REPLIES = {
+    "where_am_i": "当前未启用建图定位，无法查询房间位置。",
+    "nav_to": "当前未开启自主导航，可以说跟我走或激光笔模式。",
+    "go_home": "当前未开启自主导航，可以说跟我走或激光笔模式。",
+    "nav_cancel": "当前没有进行中的导航任务。",
+}
+
+_RELAX_PHRASES = frozenset({
+    "卸力",
+    "机械臂卸力",
+    "手臂卸力",
+    "给机械臂卸力",
+    "帮机械臂卸力",
+    "放松手臂",
+    "放松机械臂",
+    "机械臂放松",
+    "手臂放松",
+    "关闭力矩",
+    "关闭舵机力矩",
+    "松开舵机",
+    "解除力矩",
+    "小车卸力",
+    "舵机卸力",
+})
+
+_ENABLE_PHRASES = frozenset({
+    "上力",
+    "机械臂上力",
+    "手臂上力",
+    "给机械臂上力",
+    "锁紧机械臂",
+    "锁定机械臂",
+    "机械臂锁紧",
+    "锁定手臂",
+    "开启力矩",
+    "保持姿态",
+    "恢复力矩",
+})
+
+_STOP_SHORTCUT_PHRASES = frozenset({
+    "急停",
+    "紧急停止",
+    "别动",
+    "停住",
+    "马上停",
+    "立刻停",
+    "小车停下",
+    "小车急停",
+})
+
+_BATTERY_SHORTCUT_PHRASES = frozenset({
+    "查电量",
+    "查一下电量",
+    "看看电量",
+    "看看电压",
+    "电压多少",
+    "还有多少电",
+})
 
 _PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:~～·…\"'“”‘’（）()\[\]【】]+")
 
@@ -40,8 +106,8 @@ _BARE_OBJECTS = {
 _GRASP_PATTERNS = tuple(
     re.compile(tpl)
     for tpl in (
-        r"^(?:请|帮我)?(?:抓起|抓|拿起|抓取)(.+)$",
-        r"^(?:请|帮我)?把(.+?)(?:拿起来|抓起来)$",
+        r"^(?:请|帮我)?(?:抓起|抓|拿起|抓取)(?:一下|那个|这个|那根|这根)?(.+?)(?:吧)?$",
+        r"^(?:请|帮我)?把(?:那个|这个|那根|这根)?(.+?)(?:拿起来|抓起来)(?:吧)?$",
     )
 )
 
@@ -56,8 +122,47 @@ def match_bridge_shortcut(text: str) -> dict[str, Any] | None:
     if not norm:
         return None
 
+    stripped = re.sub(r"^(?:请|帮我|麻烦你|麻烦|能不能|给我|快点|赶紧)+", "", norm)
+    stripped = re.sub(r"(?:一下|吧|呀|啊|好吗|行吗)+$", "", stripped)
+    if norm in _STOP_SHORTCUT_PHRASES or stripped in _STOP_SHORTCUT_PHRASES:
+        return {
+            "kind": "command",
+            "task_id": "stop_all",
+            "params": {},
+            "source": "shortcut",
+            "ok": True,
+            "reply": "停好了。",
+        }
+    if norm in _BATTERY_SHORTCUT_PHRASES or stripped in _BATTERY_SHORTCUT_PHRASES:
+        return {
+            "kind": "command",
+            "task_id": "query_battery",
+            "params": {},
+            "source": "shortcut",
+            "ok": True,
+            "reply": "正在查询电量。",
+        }
+    if norm in _RELAX_PHRASES or stripped in _RELAX_PHRASES:
+        return {
+            "kind": "command",
+            "task_id": "arm_relax",
+            "params": {},
+            "source": "shortcut",
+            "ok": True,
+            "reply": "好的，正在给机械臂卸力。",
+        }
+    if norm in _ENABLE_PHRASES or stripped in _ENABLE_PHRASES:
+        return {
+            "kind": "command",
+            "task_id": "arm_enable",
+            "params": {},
+            "source": "shortcut",
+            "ok": True,
+            "reply": "好的，正在给机械臂上力。",
+        }
+
     if norm in {"开始示教", "开始录制示教", "录制示教"}:
-        return {"kind": "demo", "action": "start", "task": "pick up the orange", "reply": "好的，开始录制示教。"}
+        return {"kind": "demo", "action": "start", "reply": "好的，开始录制示教。"}
     if norm in {"结束示教", "停止示教", "保存示教"}:
         return {"kind": "demo", "action": "stop", "reply": "好的，正在保存示教。"}
     if norm in {"放弃示教", "取消示教", "丢弃示教"}:
@@ -82,7 +187,42 @@ def match_bridge_shortcut(text: str) -> dict[str, Any] | None:
     return None
 
 
-def execute_demo_shortcut(action: str, work_dir: str | Path, task: str = "pick up the orange") -> dict[str, Any]:
+def _has_active_demo_recorder() -> bool:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return True
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_text(errors="ignore")
+        except OSError:
+            continue
+        if "so101_lekiwi_gamepad.py" in cmdline or "atlas_leader_host.py" in cmdline:
+            return True
+    return False
+
+
+def _resolve_demo_task(work_dir: Path, explicit_task: str | None, status: dict[str, Any]) -> str:
+    if explicit_task and str(explicit_task).strip():
+        return str(explicit_task).strip()
+    task_file = work_dir / "last_demo_task.txt"
+    try:
+        saved = task_file.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved
+    except OSError:
+        pass
+    st_task = str(status.get("task") or "").strip() if isinstance(status, dict) else ""
+    return st_task or "pick up the orange"
+
+
+def execute_demo_shortcut(
+    action: str,
+    work_dir: str | Path,
+    task: str | None = None,
+    check_recorder: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Trigger local demo recorder actions from voice commands."""
     work_dir = Path(work_dir)
     cmd_path = work_dir / "demo_command.json"
@@ -92,6 +232,10 @@ def execute_demo_shortcut(action: str, work_dir: str | Path, task: str = "pick u
     if action == "start":
         if status.get("recording"):
             return {"ok": True, "status": "already_recording"}
+        recorder_ok = check_recorder() if check_recorder is not None else _has_active_demo_recorder()
+        if not recorder_ok:
+            return {"ok": False, "error": "请先开启手柄或主臂遥控，再开始示教"}
+        resolved_task = _resolve_demo_task(work_dir, task, status)
         base_id = time.strftime("%Y%m%d_%H%M%S")
         ep_id = base_id
         root = work_dir / "demonstrations" / ep_id
@@ -102,10 +246,10 @@ def execute_demo_shortcut(action: str, work_dir: str | Path, task: str = "pick u
             suffix += 1
         write_json(
             status_path,
-            {"recording": False, "status": "starting", "episode_id": ep_id, "root": str(root), "frames": 0, "task": task, "error": None},
+            {"recording": False, "status": "starting", "episode_id": ep_id, "root": str(root), "frames": 0, "task": resolved_task, "error": None},
         )
-        write_json(cmd_path, {"active": True, "episode_id": ep_id, "root": str(root), "task": task})
-        return {"ok": True, "status": "starting", "episode_id": ep_id}
+        write_json(cmd_path, {"active": True, "episode_id": ep_id, "root": str(root), "task": resolved_task})
+        return {"ok": True, "status": "starting", "episode_id": ep_id, "task": resolved_task}
 
     if action == "stop":
         write_json(cmd_path, {"active": False})
@@ -136,15 +280,66 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
+class _MtimeJsonCache:
+    """Only re-reads and parses a JSON file when its (mtime_ns, size) changes."""
+
+    def __init__(self, path: str | Path, default: Any = None):
+        self.path = Path(path)
+        self.default = default
+        self._sig: tuple[int, int] | None = None
+        self._value: Any = default
+
+    def read(self) -> Any:
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._sig = None
+            return self.default
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig == self._sig:
+            return self._value
+        val = read_json(self.path, self.default)
+        self._sig = sig
+        self._value = val
+        return val
+
+
 class LocalLlamaIntentClient:
     """Implements Router LlmParseClient protocol against local llama-server (127.0.0.1:8080)."""
 
-    def __init__(self, catalog, url: str = "http://127.0.0.1:8080/v1/chat/completions", timeout: float = 2.5):
+    def __init__(self, catalog, url: str = "http://127.0.0.1:8080/v1/chat/completions", timeout: float = 6.0):
         self.catalog = catalog
         self.url = url
         self.timeout = timeout
-        self.opener = build_opener(ProxyHandler({}))
+        parsed = urlparse(url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 8080
+        self._path = parsed.path or "/v1/chat/completions"
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
         self._catalog_text = catalog.llm_catalog_text()
+
+    def _post_json(self, body: bytes) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+        for attempt in range(2):
+            if self._conn is None:
+                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            try:
+                self._conn.request("POST", self._path, body=body, headers=headers)
+                resp = self._conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    raise OSError(f"HTTP {resp.status}")
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError, ValueError):
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                if attempt == 1:
+                    raise
+        raise OSError("llama intent request failed")
 
     def parse(self, text: str) -> dict[str, Any]:
         prompt = (
@@ -159,17 +354,12 @@ class LocalLlamaIntentClient:
             "cache_prompt": True,
             "stream": False,
         }
-        req = Request(
-            self.url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
-            with self.opener.open(req, timeout=self.timeout) as resp:
-                data = json.load(resp)
+            with self._lock:
+                data = self._post_json(body)
             content = data["choices"][0]["message"]["content"]
-        except (URLError, OSError, TimeoutError, KeyError, IndexError, ValueError, TypeError) as exc:
+        except (http.client.HTTPException, OSError, TimeoutError, KeyError, IndexError, ValueError, TypeError) as exc:
             return {"ok": False, "error": f"llama intent error: {exc}"}
 
         parsed = _extract_json_object(content)
@@ -189,6 +379,59 @@ class LocalLlamaIntentClient:
         }
 
 
+def _read_mem_avail_mib(meminfo_path: str | Path = "/proc/meminfo") -> int | None:
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def build_status_report(work_dir: str | Path) -> str:
+    """Synthesize a concise Chinese spoken summary from real status files."""
+    work_dir = Path(work_dir)
+    follow = read_json(work_dir / "visual_follow_status.json", {})
+    vla = read_json(work_dir / "vla_status.json", {})
+    yolo = read_json(work_dir / "yolo_grasp_status.json", {})
+    arm = read_json(work_dir / "arm_status.json", {})
+    demo = read_json(work_dir / "demo_status.json", {})
+
+    if isinstance(demo, dict) and demo.get("recording"):
+        activity = "正在录制示教"
+    elif isinstance(yolo, dict) and yolo.get("state") in ("SEARCH", "APPROACH", "PREGRASP", "GRASP", "CLOSE", "LIFT") and not yolo.get("finished"):
+        activity = "正在视觉抓取"
+    elif isinstance(vla, dict) and vla.get("state") == "running":
+        activity = "正在执行抓取任务"
+    elif isinstance(vla, dict) and vla.get("state") == "loading":
+        activity = "正在加载抓取模型"
+    elif isinstance(follow, dict) and follow.get("active"):
+        mode = follow.get("mode")
+        activity = "正在激光指引跟随" if mode == "laser" else "正在人体跟随"
+    else:
+        activity = "当前待命中"
+
+    parts = [activity]
+    arm_state_map = {
+        "home": "机械臂已归位",
+        "fold": "机械臂已收起",
+        "relaxed": "机械臂已卸力",
+        "holding": "机械臂已上力",
+        "placed": "夹爪已松开",
+        "moving": "机械臂移动中",
+        "no_hardware": "未连接机械臂",
+    }
+    if isinstance(arm, dict) and arm.get("state") in arm_state_map:
+        parts.append(arm_state_map[arm["state"]])
+    if isinstance(arm, dict) and isinstance(arm.get("voltage_v"), (int, float)):
+        parts.append(f"电压{float(arm['voltage_v']):.1f}伏")
+    mem_mib = _read_mem_avail_mib()
+    if mem_mib is not None:
+        parts.append(f"可用内存{mem_mib}兆")
+    return "，".join(parts) + "。"
+
+
 class StateEventWatcher:
     """Watches status JSON files and emits closed-vocabulary spoken feedback via feedback_policy."""
 
@@ -201,16 +444,28 @@ class StateEventWatcher:
         self.style_select = style_select
         self._last_variant: dict[str, str] = {}
 
-        follow0 = read_json(self.work_dir / "visual_follow_status.json", {})
+        self._follow_cache = _MtimeJsonCache(self.work_dir / "visual_follow_status.json", {})
+        self._vla_cache = _MtimeJsonCache(self.work_dir / "vla_status.json", {})
+        self._demo_cache = _MtimeJsonCache(self.work_dir / "demo_status.json", {})
+        self._arm_cache = _MtimeJsonCache(self.work_dir / "arm_status.json", {})
+        self._yolo_cache = _MtimeJsonCache(self.work_dir / "yolo_grasp_status.json", {})
+
+        follow0 = self._follow_cache.read()
         self._prev_follow_active = bool(follow0.get("active", False))
         self._prev_follow_mode = str(follow0.get("mode") or "idle")
         self._prev_follow_found = bool(follow0.get("target_found", True))
 
-        vla0 = read_json(self.work_dir / "vla_status.json", {})
+        vla0 = self._vla_cache.read()
         self._prev_vla_ts = float(vla0.get("timestamp", 0.0))
 
-        demo0 = read_json(self.work_dir / "demo_status.json", {})
+        demo0 = self._demo_cache.read()
         self._prev_demo_key = (demo0.get("status"), demo0.get("episode_id"))
+
+        arm0 = self._arm_cache.read()
+        self._prev_arm_ts = float(arm0.get("timestamp", 0.0))
+
+        yolo0 = self._yolo_cache.read()
+        self._prev_yolo_ts = float(yolo0.get("timestamp", 0.0))
 
     def _speak_event(self, event: str) -> str:
         from voice_control.feedback_policy import render_feedback
@@ -231,13 +486,16 @@ class StateEventWatcher:
         out: list[tuple[str, str]] = []
 
         # 1. Visual follow transitions
-        follow = read_json(self.work_dir / "visual_follow_status.json", {})
+        follow = self._follow_cache.read()
         if isinstance(follow, dict) and follow:
             active = bool(follow.get("active", False))
             mode = str(follow.get("mode") or "idle")
             found = bool(follow.get("target_found", self._prev_follow_found))
-            if not self._prev_follow_active and active and mode == "person":
-                out.append(("follow_started", self._speak_event("follow_started")))
+            if not self._prev_follow_active and active:
+                if mode == "person":
+                    out.append(("follow_started", self._speak_event("follow_started")))
+                elif mode == "laser":
+                    out.append(("laser_started", "激光指引已启动。"))
             elif self._prev_follow_active and not active:
                 if follow.get("error") or not self._prev_follow_found:
                     out.append(("follow_target_lost_stopped", self._speak_event("follow_target_lost_stopped")))
@@ -246,7 +504,7 @@ class StateEventWatcher:
             self._prev_follow_found = found
 
         # 2. Resident VLA grasp events
-        vla = read_json(self.work_dir / "vla_status.json", {})
+        vla = self._vla_cache.read()
         if isinstance(vla, dict) and vla:
             ts = float(vla.get("timestamp", 0.0))
             ev = vla.get("event")
@@ -256,7 +514,7 @@ class StateEventWatcher:
                     out.append((ev, self._speak_event(ev)))
 
         # 3. Demo recording saved / discarded
-        demo = read_json(self.work_dir / "demo_status.json", {})
+        demo = self._demo_cache.read()
         if isinstance(demo, dict) and demo:
             key = (demo.get("status"), demo.get("episode_id"))
             if key != self._prev_demo_key:
@@ -267,5 +525,31 @@ class StateEventWatcher:
                     out.append(("demo_saved", f"示教已保存，共{max(1, count)}条"))
                 elif demo.get("status") == "discarded":
                     out.append(("demo_discarded", "已丢弃一条示教"))
+
+        # 4. Arm / voice executor status transitions
+        arm = self._arm_cache.read()
+        if isinstance(arm, dict) and arm:
+            ts = float(arm.get("timestamp", 0.0))
+            if ts > self._prev_arm_ts:
+                self._prev_arm_ts = ts
+                ev = str(arm.get("event") or "arm_event")
+                speech = str(arm.get("speech") or "").strip()
+                if speech:
+                    out.append((ev, speech))
+                elif ev in PHRASES:
+                    out.append((ev, self._speak_event(ev)))
+
+        # 5. YOLO grasp status completion
+        yolo = self._yolo_cache.read()
+        if isinstance(yolo, dict) and yolo:
+            ts = float(yolo.get("timestamp", 0.0))
+            if ts > self._prev_yolo_ts:
+                self._prev_yolo_ts = ts
+                if yolo.get("finished") and not yolo.get("user_stopped"):
+                    if yolo.get("state") == "DONE":
+                        out.append(("grasp_confirmed_held", self._speak_event("grasp_confirmed_held")))
+                    elif yolo.get("state") == "ABORT":
+                        msg = str(yolo.get("message") or "").strip()
+                        out.append(("yolo_grasp_aborted", msg or self._speak_event("grasp_failed_not_held_stopped")))
 
         return out

@@ -10,6 +10,8 @@ from atlas_vla_service import (
     MockSmolVLARunner,
     ResidentVLAController,
     clamp_lekiwi_action,
+    discover_smolvla_checkpoints,
+    resolve_smolvla_checkpoint,
     select_policy_camera_inputs,
     voice_params_to_vla_task,
 )
@@ -150,3 +152,96 @@ def test_resident_vla_controller_respects_replan_steps(tmp_path):
     assert res["state"] == "succeeded"
     assert res["steps"] == 6
     assert len(calls) == 3  # 6 steps / replan_steps=2 -> 3 replans instead of 1
+
+
+def test_checkpoint_discovery_prefers_trained_over_base(tmp_path):
+    models_root = tmp_path / "models"
+    for name in ("smolvla_base", "smolvla-gluestick-20261201", "incomplete_dir"):
+        d = models_root / name
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}", encoding="utf-8")
+        if name != "incomplete_dir":
+            (d / "model.safetensors").write_bytes(b"fake")
+
+    found = discover_smolvla_checkpoints([models_root])
+    assert [p.name for p in found] == ["smolvla-gluestick-20261201", "smolvla_base"]
+    assert resolve_smolvla_checkpoint(None, [models_root]).name == "smolvla-gluestick-20261201"
+    assert resolve_smolvla_checkpoint("smolvla_base", [models_root]).name == "smolvla_base"
+    assert resolve_smolvla_checkpoint("does_not_exist", [models_root]) is None
+
+
+def test_execute_pending_and_older_voice_stop_handling(tmp_path):
+    runner = MockSmolVLARunner(chunk_size=4, action_dim=9)
+    now = time.time()
+    # Older voice stop_all should NOT abort a newer web vla_command.json start.
+    (tmp_path / "last_voice_command.json").write_text(
+        json.dumps({"timestamp": now - 2.0, "ok": True, "task_id": "stop_all", "params": {}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "vla_command.json").write_text(
+        json.dumps({"timestamp": now, "active": True, "task": "pick up the gluestick"}),
+        encoding="utf-8",
+    )
+    ctrl = ResidentVLAController(
+        runner,
+        session_factory=lambda: HardwareSession(dry_run=True),
+        work_dir=tmp_path,
+        fps=200.0,
+        max_steps=4,
+        checkpoint_name="smolvla-gluestick-20261201",
+        no_hardware=True,
+        execute_pending=True,
+    )
+    cmd, task = ctrl.check_commands()
+    assert cmd == "start"
+    assert task == "pick up the gluestick"
+
+    res = ctrl.run_task(task)
+    assert res["state"] == "succeeded"
+    assert res["steps"] == 4
+    assert res["checkpoint"] == "smolvla-gluestick-20261201"
+    assert res["no_hardware"] is True
+
+    # If user clicked stop during cold start, execute_pending sees active=False and does not run.
+    (tmp_path / "vla_command.json").write_text(
+        json.dumps({"timestamp": now + 10.0, "active": False}),
+        encoding="utf-8",
+    )
+    ctrl_stopped = ResidentVLAController(
+        runner,
+        session_factory=lambda: HardwareSession(dry_run=True),
+        work_dir=tmp_path,
+        fps=200.0,
+        max_steps=4,
+        execute_pending=True,
+    )
+    assert ctrl_stopped.check_commands() == ("stop", None)
+
+
+def test_resident_vla_handles_grasp_retry_and_arm_preemption(tmp_path):
+    runner = MockSmolVLARunner(chunk_size=4, action_dim=9)
+    ctrl = ResidentVLAController(
+        runner,
+        session_factory=lambda: HardwareSession(dry_run=True),
+        work_dir=tmp_path,
+        fps=50.0,
+        max_steps=4,
+    )
+    base_ts = time.time() + 10
+    (tmp_path / "last_voice_command.json").write_text(
+        json.dumps({"timestamp": base_ts, "ok": True, "task_id": "grasp", "params": {"object": "cup"}}),
+        encoding="utf-8",
+    )
+    assert ctrl.check_commands() == ("start", "pick up the cup")
+
+    (tmp_path / "last_voice_command.json").write_text(
+        json.dumps({"timestamp": base_ts + 1, "ok": True, "task_id": "grasp_retry", "params": {}}),
+        encoding="utf-8",
+    )
+    assert ctrl.check_commands() == ("start", "pick up the cup")
+
+    (tmp_path / "last_voice_command.json").write_text(
+        json.dumps({"timestamp": base_ts + 2, "ok": True, "task_id": "arm_relax", "params": {}}),
+        encoding="utf-8",
+    )
+    assert ctrl.check_commands() == ("stop", None)

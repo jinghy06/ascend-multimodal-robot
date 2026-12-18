@@ -263,25 +263,32 @@ def parse_args(argv=None):
     return args
 
 
-def make_robot_config(port, robot_id):
+def make_robot_config(port, robot_id, disable_torque_on_disconnect=True):
     from lerobot.robots.lekiwi import LeKiwiConfig
 
     return LeKiwiConfig(
         port=port,
         id=robot_id,
+        disable_torque_on_disconnect=disable_torque_on_disconnect,
         cameras={},
         max_relative_target=None,
     )
 
 
 def configure_bus_retries(robot, retries=3):
-    original_write = robot.bus.write
+    for method_name in ("write", "sync_read", "sync_write"):
+        original = getattr(robot.bus, method_name, None)
+        if not callable(original):
+            continue
 
-    def write_with_retry(*args, **kwargs):
-        kwargs["num_retry"] = max(retries, kwargs.get("num_retry", 0))
-        return original_write(*args, **kwargs)
+        def _make_wrapper(fn):
+            def with_retry(*args, **kwargs):
+                kwargs["num_retry"] = max(retries, kwargs.get("num_retry", 0))
+                return fn(*args, **kwargs)
 
-    robot.bus.write = write_with_retry
+            return with_retry
+
+        setattr(robot.bus, method_name, _make_wrapper(original))
 
 
 def main(argv=None):

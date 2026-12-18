@@ -5,12 +5,14 @@ import numpy as np
 import pytest
 
 from atlas_demo_recorder import (
+    AsyncCameraGrabber,
     DemoCommandManager,
     EpisodeRecorder,
     add_dataset_frame,
     detect_usb_vid_pid,
     open_v4l2_camera,
     preferred_camera_fourcc,
+    resolve_camera_index,
 )
 
 
@@ -111,8 +113,8 @@ def test_episode_recorder_saves_synchronized_lerobot_frames(tmp_path):
     assert frame["task"] == "pick up the orange"
     assert frame["action"].shape == (9,)
     assert frame["observation.state"].shape == (9,)
-    assert frame["observation.images.front"].shape == (480, 640, 3)
-    assert frame["observation.images.wrist"].shape == (480, 640, 3)
+    assert frame["observation.images.front"].shape == (360, 480, 3)
+    assert frame["observation.images.wrist"].shape == (360, 480, 3)
     assert float(frame["action"][0]) == 1.0
 
     write_command(command_path, False, episode_root)
@@ -221,7 +223,8 @@ def test_camera_warmup_retries_before_first_frame(tmp_path):
 def test_camera_failure_does_not_recreate_episode(tmp_path):
     command_path = tmp_path / "command.json"
     status_path = tmp_path / "status.json"
-    write_command(command_path, True, tmp_path / "episode_000")
+    episode_root = tmp_path / "episode_000"
+    write_command(command_path, True, episode_root)
     dataset = FakeDataset()
     creations = []
 
@@ -242,7 +245,9 @@ def test_camera_failure_does_not_recreate_episode(tmp_path):
 
     status = json.loads(status_path.read_text())
     assert status["status"] == "error"
-    assert len(creations) == 1
+    assert len(creations) == 0
+    assert episode_root.exists() is False
+    assert json.loads(command_path.read_text())["active"] is False
 
 
 def test_preferred_camera_fourcc_selects_yuyv_for_1e45_0209_and_mjpg_otherwise(tmp_path):
@@ -401,3 +406,218 @@ def test_episode_recorder_decouples_high_rate_control_to_target_fps(tmp_path):
     assert dataset.frames[0]["timestamp"] == pytest.approx(0.0)
     assert dataset.frames[1]["timestamp"] == pytest.approx(0.1)
     recorder.close()
+
+
+def test_episode_recorder_custom_shape_and_saving_status(tmp_path):
+    command_path = tmp_path / "command.json"
+    status_path = tmp_path / "status.json"
+    episode_root = tmp_path / "ep_saving"
+    seen_statuses = []
+
+    class HookedDataset(FakeDataset):
+        def save_episode(self):
+            seen_statuses.append(json.loads(status_path.read_text(encoding="utf-8"))["status"])
+            super().save_episode()
+
+    dataset = HookedDataset()
+    write_command(command_path, True, episode_root, episode_id="ep_saving")
+    recorder = EpisodeRecorder(
+        FakeRobot(),
+        command_path,
+        status_path,
+        dataset_factory=lambda **kwargs: dataset,
+        capture_factory=lambda index: FakeCapture(index),
+        image_shape=(240, 320, 3),
+    )
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+    assert dataset.frames[0]["observation.images.front"].shape == (240, 320, 3)
+
+    write_command(command_path, False, episode_root, episode_id="ep_saving")
+    time.sleep(0.11)
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+    assert seen_statuses == ["saving"]
+    assert json.loads(status_path.read_text(encoding="utf-8"))["status"] == "saved"
+    recorder.close()
+
+
+def test_resolve_camera_index_by_usb_vid_pid_handles_node_drift(tmp_path):
+    sysfs = tmp_path / "sys_v4l"
+    nodes = [
+        (0, "4c4a", "4a55", "0"),
+        (1, "4c4a", "4a55", "1"),
+        (3, "1e45", "0209", "0"),
+        (5, "1e45", "0209", "1"),
+    ]
+    for idx, vid, pid, dev_idx in nodes:
+        vdir = sysfs / f"video{idx}" / "device"
+        vdir.mkdir(parents=True)
+        (sysfs / f"video{idx}" / "index").write_text(dev_idx, encoding="utf-8")
+        (vdir / "idVendor").write_text(vid + "\n", encoding="utf-8")
+        (vdir / "idProduct").write_text(pid + "\n", encoding="utf-8")
+
+    assert resolve_camera_index("front", sysfs_root=sysfs) == 0
+    assert resolve_camera_index("wrist", sysfs_root=sysfs) == 3
+    assert resolve_camera_index("front", sysfs_root=tmp_path / "missing") == 0
+    assert resolve_camera_index("wrist", sysfs_root=tmp_path / "missing") == 2
+
+
+def test_resolve_camera_index_refuses_to_hijack_other_camera_node(tmp_path):
+    sysfs = tmp_path / "sys_v4l"
+    vdir = sysfs / "video0" / "device"
+    vdir.mkdir(parents=True)
+    (sysfs / "video0" / "index").write_text("0", encoding="utf-8")
+    (vdir / "idVendor").write_text("1e45\n", encoding="utf-8")
+    (vdir / "idProduct").write_text("0209\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="belongs to 1e45:0209"):
+        resolve_camera_index("front", sysfs_root=sysfs)
+
+
+def test_episode_recorder_async_save_does_not_block_control_loop(tmp_path):
+    command_path = tmp_path / "command.json"
+    status_path = tmp_path / "status.json"
+    ep1 = tmp_path / "ep_async_1"
+    ep2 = tmp_path / "ep_async_2"
+    created = []
+
+    class SlowSaveDataset(FakeDataset):
+        def save_episode(self):
+            time.sleep(0.35)
+            super().save_episode()
+
+    def ds_factory(**kwargs):
+        ds = SlowSaveDataset()
+        created.append(ds)
+        return ds
+
+    write_command(command_path, True, ep1, episode_id="ep_async_1")
+    recorder = EpisodeRecorder(
+        FakeRobot(),
+        command_path,
+        status_path,
+        dataset_factory=ds_factory,
+        capture_factory=lambda index: FakeCapture(index),
+        async_save=True,
+    )
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+    assert recorder.recording is True
+
+    write_command(command_path, False, ep1, episode_id="ep_async_1")
+    time.sleep(0.11)
+    t0 = time.monotonic()
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.1
+    assert recorder.recording is False
+    assert recorder.saving is True
+    assert json.loads(status_path.read_text(encoding="utf-8"))["status"] == "saving"
+
+    # Overlapping start while background save is active should defer safely
+    write_command(command_path, True, ep2, episode_id="ep_async_2")
+    recorder.last_command_check = 0.0
+    assert recorder.wants_observation() is False
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+    assert len(created) == 1
+
+    recorder.close()
+    assert created[0].saved is True
+    assert recorder.saving is False
+    assert json.loads(status_path.read_text(encoding="utf-8"))["status"] == "saved"
+
+
+def test_episode_recorder_preserves_distinct_observation_state_and_action(tmp_path):
+    command_path = tmp_path / "command.json"
+    status_path = tmp_path / "status.json"
+    dataset = FakeDataset()
+    write_command(command_path, True, tmp_path / "ep_distinct", episode_id="ep_distinct")
+
+    recorder = EpisodeRecorder(
+        FakeRobot(),
+        command_path,
+        status_path,
+        dataset_factory=lambda **kwargs: dataset,
+        capture_factory=lambda index: FakeCapture(index),
+    )
+    obs = {**ARM_OBSERVATION, "arm_shoulder_pan.pos": 1.0, "arm_gripper.pos": 25.0}
+    act = {**ARM_OBSERVATION, "arm_shoulder_pan.pos": 8.0, "arm_gripper.pos": 5.0}
+    recorder.record(obs, act)
+
+    frame = dataset.frames[0]
+    assert float(frame["observation.state"][0]) == pytest.approx(1.0)
+    assert float(frame["observation.state"][5]) == pytest.approx(25.0)
+    assert float(frame["action"][0]) == pytest.approx(8.0)
+    assert float(frame["action"][5]) == pytest.approx(5.0)
+
+    # Partial observation missing x.vel/y.vel/theta.vel (e.g. bus read fallback) must not raise KeyError
+    partial_obs = {k: v for k, v in obs.items() if not k.endswith(".vel")}
+    time.sleep(0.11)
+    recorder.record(partial_obs, {**act, "x.vel": 0.12})
+    assert len(dataset.frames) == 2
+    assert float(dataset.frames[1]["observation.state"][0]) == pytest.approx(1.0)
+    assert float(dataset.frames[1]["observation.state"][6]) == pytest.approx(0.12)
+    recorder.close()
+
+
+def test_zero_frame_error_after_dataset_create_cleans_up_empty_dir(tmp_path):
+    command_path = tmp_path / "command.json"
+    status_path = tmp_path / "status.json"
+    episode_root = tmp_path / "demonstrations" / "ep_fail_f0"
+    write_command(command_path, True, episode_root, episode_id="ep_fail_f0")
+
+    class BrokenDataset(FakeDataset):
+        def add_frame(self, frame):
+            raise RuntimeError("disk write boom")
+
+    def ds_factory(**kwargs):
+        (episode_root / "meta").mkdir(parents=True, exist_ok=True)
+        (episode_root / "meta" / "info.json").write_text(
+            json.dumps({"total_episodes": 0, "total_frames": 0}), encoding="utf-8"
+        )
+        return BrokenDataset()
+
+    recorder = EpisodeRecorder(
+        FakeRobot(),
+        command_path,
+        status_path,
+        dataset_factory=ds_factory,
+        capture_factory=lambda index: FakeCapture(index),
+    )
+    recorder.record(ARM_OBSERVATION, dict(ARM_OBSERVATION))
+
+    status = json.loads(status_path.read_text())
+    assert status["status"] == "error"
+    assert episode_root.exists() is False
+    assert json.loads(command_path.read_text())["active"] is False
+    recorder.close()
+
+
+def test_async_camera_grabber_recovers_via_usb_reset_and_reopen():
+    broken_cap = FakeCapture(2, failures=99)
+    healthy_cap = FakeCapture(7, failures=0)
+    calls = []
+
+    def usb_reset():
+        calls.append("reset")
+        return True
+
+    def reopen():
+        calls.append("reopen")
+        return healthy_cap
+
+    grabber = AsyncCameraGrabber(
+        "front",
+        broken_cap,
+        max_consecutive_failures=2,
+        reopen_factory=reopen,
+        usb_reset_fn=usb_reset,
+        max_recoveries=1,
+    )
+    try:
+        frame = grabber.latest(timeout=2.0)
+        assert frame.shape == (480, 640, 3)
+        assert int(frame[0, 0, 0]) == 7
+        assert broken_cap.released is True
+        assert calls == ["reset", "reopen"]
+        assert grabber.is_healthy() is True
+    finally:
+        grabber.release()
