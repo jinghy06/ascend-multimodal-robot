@@ -103,9 +103,39 @@ def load_arm_poses(work_dir: str | Path) -> tuple[dict[str, float], dict[str, fl
 def format_battery_speech(voltage_v: float | None) -> str:
     if voltage_v is None or not math.isfinite(voltage_v):
         return "当前未检测到舵机电源电压。"
-    if voltage_v < 10.8:
+    if voltage_v < 5.4:
         return f"当前供电电压{voltage_v:.1f}伏，电量偏低，请及时充电。"
     return f"当前供电电压{voltage_v:.1f}伏，电量正常。"
+
+
+def _connect_bus_with_retry(
+    bus,
+    *,
+    handshake: bool = True,
+    attempts: int = 3,
+    delay_sec: float = 0.08,
+) -> None:
+    """Connect Feetech bus with optional handshake retries for flaky single-ping reads."""
+    total_attempts = max(1, int(attempts)) if handshake else 1
+    last_exc: Exception | None = None
+    for attempt in range(total_attempts):
+        try:
+            try:
+                bus.connect(handshake=handshake)
+            except TypeError:
+                bus.connect()
+            return
+        except Exception as exc:
+            last_exc = exc
+            try:
+                if getattr(bus, "is_connected", False):
+                    bus.disconnect(disable_torque=False)
+            except Exception:
+                pass
+            if attempt + 1 < total_attempts:
+                time.sleep(delay_sec)
+    if last_exc is not None:
+        raise last_exc
 
 
 def _read_bus_voltage(bus) -> float | None:
@@ -253,7 +283,7 @@ class ArmHardwareDriver:
 
     def _connect_preserving_torque(self, robot) -> None:
         """Connect without dropping existing arm torque (prevents mid-air dip on place/fold/reset)."""
-        robot.bus.connect()
+        _connect_bus_with_retry(robot.bus, handshake=True, attempts=3)
         already_enabled = False
         try:
             already_enabled = bool(int(robot.bus.read("Torque_Enable", "arm_shoulder_lift", normalize=False)))
@@ -329,56 +359,78 @@ class ArmHardwareDriver:
 
         with self._bus_lock():
             robot = self._make_robot(disable_torque_on_disconnect=False)
-            self._connect_preserving_torque(robot)
+            _connect_bus_with_retry(robot.bus, handshake=False, attempts=1)
             try:
-                obs = robot.get_observation()
-                hold = {j: float(obs.get(j, 0.0)) for j in ARM_JOINTS}
-                start_g = hold["arm_gripper.pos"]
+                start_g = float(robot.bus.read("Present_Position", "arm_gripper", num_retry=3))
+                try:
+                    robot.bus.write("Torque_Enable", "arm_gripper", 1, normalize=False, num_retry=3)
+                except Exception:
+                    pass
                 goal_g = max(0.0, min(100.0, float(target_pos)))
                 n_steps = max(1, int(math.ceil(abs(goal_g - start_g) / max(0.5, float(max_step)))))
                 period = 1.0 / max(5.0, float(rate))
                 for step in range(1, n_steps + 1):
                     if should_abort is not None and should_abort():
-                        robot.stop_base()
+                        try:
+                            robot.bus.sync_write("Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=3)
+                        except Exception:
+                            pass
                         return False, _read_bus_voltage(robot.bus)
                     alpha = step / n_steps
-                    cmd = dict(hold)
-                    cmd["arm_gripper.pos"] = start_g + alpha * (goal_g - start_g)
-                    cmd["x.vel"] = 0.0
-                    cmd["y.vel"] = 0.0
-                    cmd["theta.vel"] = 0.0
-                    robot.send_action(cmd)
+                    val = start_g + alpha * (goal_g - start_g)
+                    robot.bus.write("Goal_Position", "arm_gripper", val, num_retry=3)
                     time.sleep(period)
                 return True, _read_bus_voltage(robot.bus)
             finally:
                 try:
-                    if robot.is_connected:
-                        robot.stop_base()
-                        robot.disconnect()
+                    if robot.bus.is_connected:
+                        try:
+                            robot.bus.sync_write("Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=3)
+                        except Exception:
+                            pass
+                        robot.bus.disconnect(disable_torque=False)
                 except Exception:
                     pass
 
     def relax_torque(self) -> float | None:
-        """Disable torque directly via bus without calling robot.connect() (zero twitch)."""
+        """Disable torque directly via bus without handshake abort (zero twitch, tolerates flaky IDs)."""
         if self.dry_run:
             self._mock_torque = False
             return self._mock_voltage
 
         with self._bus_lock():
             robot = self._make_robot(disable_torque_on_disconnect=True)
-            robot.bus.connect()
+            _connect_bus_with_retry(robot.bus, handshake=False, attempts=1)
             try:
                 try:
                     robot.bus.sync_write("Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=3)
                 except Exception:
                     pass
                 voltage = _read_bus_voltage(robot.bus)
-                robot.bus.disable_torque()
+                motors = list(getattr(robot.bus, "motors", ()) or ())
+                if motors:
+                    relaxed = 0
+                    failed: list[str] = []
+                    for motor in motors:
+                        try:
+                            robot.bus.disable_torque(motor, num_retry=3)
+                            relaxed += 1
+                        except TypeError:
+                            robot.bus.disable_torque(motor)
+                            relaxed += 1
+                        except Exception:
+                            failed.append(str(motor))
+                    if relaxed == 0 and failed:
+                        raise RuntimeError("舵机总线无响应，请检查舵机供电或串口")
+                    if failed:
+                        print(f"[EXECUTOR] relax_torque skipped unreachable motors: {failed}", flush=True)
+                else:
+                    robot.bus.disable_torque()
                 return voltage
             finally:
                 try:
                     if robot.bus.is_connected:
-                        robot.bus.disconnect(disable_torque=True)
+                        robot.bus.disconnect(disable_torque=False)
                 except Exception:
                     pass
 
@@ -390,12 +442,31 @@ class ArmHardwareDriver:
 
         with self._bus_lock():
             robot = self._make_robot(disable_torque_on_disconnect=False)
-            robot.bus.connect()
+            _connect_bus_with_retry(robot.bus, handshake=False, attempts=1)
             try:
-                present = robot.bus.sync_read("Present_Position", robot.arm_motors)
-                robot.bus.sync_write("Goal_Position", present)
-                robot.bus.sync_write("Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=3)
-                robot.bus.enable_torque()
+                try:
+                    robot.bus.sync_write("Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=3)
+                except Exception:
+                    pass
+                enabled = 0
+                failed: list[str] = []
+                for motor in list(getattr(robot, "arm_motors", ()) or ()):
+                    try:
+                        pos = robot.bus.read("Present_Position", motor, num_retry=3)
+                        robot.bus.write("Goal_Position", motor, pos, num_retry=3)
+                        robot.bus.enable_torque(motor, num_retry=3)
+                        enabled += 1
+                    except Exception:
+                        failed.append(str(motor))
+                for motor in list(getattr(robot, "base_motors", ()) or ()):
+                    try:
+                        robot.bus.enable_torque(motor, num_retry=3)
+                    except Exception:
+                        pass
+                if enabled == 0 and failed:
+                    raise RuntimeError("舵机总线无响应，请检查舵机供电或串口")
+                if failed:
+                    print(f"[EXECUTOR] enable_torque_hold skipped unreachable motors: {failed}", flush=True)
                 return _read_bus_voltage(robot.bus)
             finally:
                 try:
@@ -410,7 +481,7 @@ class ArmHardwareDriver:
 
         with self._bus_lock(timeout_sec=1.5):
             robot = self._make_robot(disable_torque_on_disconnect=False)
-            robot.bus.connect()
+            _connect_bus_with_retry(robot.bus, handshake=False, attempts=1)
             try:
                 return _read_bus_voltage(robot.bus)
             finally:

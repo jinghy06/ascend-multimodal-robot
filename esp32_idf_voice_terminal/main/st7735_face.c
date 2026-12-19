@@ -24,6 +24,11 @@
 static spi_device_handle_t s_spi = NULL;
 static uint16_t *s_fb = NULL;
 static uint16_t *s_dma_strip = NULL;
+static uint16_t s_bg_lut[4][LCD_H];
+static int s_diag_err_bus = -1;
+static int s_diag_err_dev = -1;
+static int s_diag_tx_err = 0;
+static volatile uint32_t s_diag_frames = 0;
 static uint8_t s_sub_buf[SUBTITLE_BYTES];
 static volatile bool s_sub_has_top = false;
 static volatile bool s_sub_has_bot = false;
@@ -84,9 +89,17 @@ static void lcd_cmd(uint8_t cmd) {
 
 static void lcd_data(const void *data, size_t len) {
     if (len == 0) return;
+    const uint8_t *p = (const uint8_t *)data;
+    const size_t max_chunk = LCD_W * STRIP_ROWS * sizeof(uint16_t);
     gpio_set_level(TFT_DC, 1);
-    spi_transaction_t t = { .length = len * 8, .tx_buffer = data };
-    spi_device_polling_transmit(s_spi, &t);
+    while (len > 0) {
+        size_t chunk = (len > max_chunk) ? max_chunk : len;
+        spi_transaction_t t = { .length = chunk * 8, .tx_buffer = p };
+        esp_err_t err = spi_device_polling_transmit(s_spi, &t);
+        if (err != ESP_OK && s_diag_tx_err == 0) s_diag_tx_err = (int)err;
+        p += chunk;
+        len -= chunk;
+    }
 }
 
 static void lcd_data_byte(uint8_t b) {
@@ -184,6 +197,18 @@ void st7735_face_init(void) {
     s_fb = heap_caps_malloc(LCD_W * LCD_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_fb) s_fb = malloc(LCD_W * LCD_H * sizeof(uint16_t));
     s_dma_strip = heap_caps_malloc(LCD_W * STRIP_ROWS * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    for (int st = 0; st < 4; ++st) {
+        for (int y = 0; y < LCD_H; ++y) {
+            uint8_t r = (uint8_t)(8 + (y * 6) / LCD_H);
+            uint8_t g = (uint8_t)(18 + (y * 18) / LCD_H);
+            uint8_t b = (uint8_t)(40 + (y * 28) / LCD_H);
+            if (st == FACE_LISTENING) g = (uint8_t)(g + 10);
+            else if (st == FACE_SPEAKING) { r = (uint8_t)(r + 10); b = (uint8_t)(b + 10); }
+            s_bg_lut[st][y] = rgb565(r, g, b);
+        }
+    }
+    s_diag_err_bus = (int)err_bus;
+    s_diag_err_dev = (int)err_dev;
     ESP_LOGW("ST7735", "init bus=%d dev=%d fb=%p strip=%p", err_bus, err_dev, s_fb, s_dma_strip);
 
     gpio_set_level(TFT_RST, 0);
@@ -204,15 +229,12 @@ void st7735_face_draw(face_state_t state, uint32_t now_ms) {
 
     float t = (float)now_ms * 0.001f;
 
-    // 1. Deep-ocean ambient gradient background
+    // 1. Deep-ocean ambient gradient background (precomputed LUT)
+    const uint16_t *bg_lut = s_bg_lut[(unsigned)state < 4 ? (int)state : 0];
     for (int y = 0; y < LCD_H; ++y) {
-        uint8_t r = (uint8_t)(8 + (y * 6) / LCD_H);
-        uint8_t g = (uint8_t)(18 + (y * 18) / LCD_H);
-        uint8_t b = (uint8_t)(40 + (y * 28) / LCD_H);
-        if (state == FACE_LISTENING) g = (uint8_t)(g + 10);
-        else if (state == FACE_SPEAKING) { r = (uint8_t)(r + 10); b = (uint8_t)(b + 10); }
-        uint16_t row_c = rgb565(r, g, b);
-        for (int x = 0; x < LCD_W; ++x) s_fb[y * LCD_W + x] = row_c;
+        uint16_t row_c = bg_lut[y];
+        uint16_t *row_dst = s_fb + y * LCD_W;
+        for (int x = 0; x < LCD_W; ++x) row_dst[x] = row_c;
     }
 
     // 2. Ambient rising bubbles on left/right edges
@@ -303,4 +325,14 @@ void st7735_face_draw(face_state_t state, uint32_t now_ms) {
     } else {
         lcd_data(s_fb, LCD_W * LCD_H * sizeof(uint16_t));
     }
+    s_diag_frames++;
+}
+
+void st7735_face_get_diag(int *err_bus, int *err_dev, int *fb_ok, int *strip_ok, int *tx_err, uint32_t *frames) {
+    if (err_bus) *err_bus = s_diag_err_bus;
+    if (err_dev) *err_dev = s_diag_err_dev;
+    if (fb_ok) *fb_ok = (s_fb != NULL) ? 1 : 0;
+    if (strip_ok) *strip_ok = (s_dma_strip != NULL) ? 1 : 0;
+    if (tx_err) *tx_err = s_diag_tx_err;
+    if (frames) *frames = s_diag_frames;
 }

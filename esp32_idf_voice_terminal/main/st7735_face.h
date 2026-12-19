@@ -16,3 +16,4 @@ typedef enum {
 void st7735_face_init(void);
 void st7735_face_set_subtitle(const uint8_t *bitmap_560, uint32_t now_ms);
 void st7735_face_draw(face_state_t state, uint32_t now_ms);
+void st7735_face_get_diag(int *err_bus, int *err_dev, int *fb_ok, int *strip_ok, int *tx_err, uint32_t *frames);

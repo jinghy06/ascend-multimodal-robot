@@ -55,7 +55,12 @@ commands:
 - id: follow_start
   templates:
   - 跟着我
+  - 跟着我走
   - 跟我走
+  - 跟我来
+  - 跟上我
+  - 跟上
+  - 跟住我
   - 开始跟随
   - 跟随我
   params: []

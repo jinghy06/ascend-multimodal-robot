@@ -323,6 +323,18 @@ static void handle_usb_json_line(const char *line) {
             }
         } else if (strcmp(cmd->valuestring, "tts_cancel") == 0) {
             cancel_tts();
+        } else if (strcmp(cmd->valuestring, "diag") == 0) {
+            int err_bus = -1, err_dev = -1, fb_ok = 0, strip_ok = 0, tx_err = 0;
+            uint32_t frames = 0;
+            st7735_face_get_diag(&err_bus, &err_dev, &fb_ok, &strip_ok, &tx_err, &frames);
+            char dbuf[256];
+            int n = snprintf(dbuf, sizeof(dbuf),
+                             "{\"diag\":true,\"display_ok\":%s,\"teleop_ok\":%s,\"free_int\":%u,\"err_bus\":%d,\"err_dev\":%d,\"fb_ok\":%d,\"strip_ok\":%d,\"tx_err\":%d,\"frames\":%lu}\n",
+                             s_display_task_ok ? "true" : "false",
+                             s_teleop_task_ok ? "true" : "false",
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                             err_bus, err_dev, fb_ok, strip_ok, tx_err, (unsigned long)frames);
+            if (n > 0) usb_write_locked(dbuf, (size_t)n, pdMS_TO_TICKS(100));
         }
         cJSON_Delete(root);
         return;

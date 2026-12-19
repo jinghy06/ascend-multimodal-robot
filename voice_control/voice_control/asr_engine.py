@@ -68,7 +68,11 @@ class StreamingAsrEngine:
         return self._recognizer.get_result(stream).strip()
 
     def finalize(self, stream) -> str:
-        """输入结束后取最终结果并重置流。"""
+        """输入结束后补齐尾静音并取最终结果，随后重置流。"""
+        tail = np.zeros(int(0.5 * self.sample_rate), dtype=np.float32)
+        stream.accept_waveform(self.sample_rate, tail)
+        if hasattr(stream, "input_finished"):
+            stream.input_finished()
         self.decode(stream)
         text = self.partial_text(stream)
         self._recognizer.reset(stream)
@@ -78,6 +82,94 @@ class StreamingAsrEngine:
         return self._recognizer.is_endpoint(stream)
 
 
+class OfflineSenseVoiceAsrEngine:
+    """离线 SenseVoiceSmall 识别器封装（兼容 AsrPipeline 引擎接口）。
+
+    模型目录需含 tokens.txt 及 model.int8.onnx（回退 model.onnx）。
+    仅在 finalize 时执行一次完整解码，并按 speech_start 自动裁掉前导静音。
+    """
+
+    is_offline = True
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        sample_rate: int = 16000,
+        feature_dim: int = 80,
+        num_threads: int = 2,
+        provider: str = "cpu",
+        language: str = "zh",
+        use_itn: bool = True,
+    ):
+        import sherpa_onnx
+
+        model_dir = Path(model_dir)
+        model_path = model_dir / "model.int8.onnx"
+        if not model_path.is_file():
+            model_path = model_dir / "model.onnx"
+        if not model_path.is_file():
+            raise FileNotFoundError(f"{model_dir} 中缺少 model.int8.onnx / model.onnx")
+
+        self.sample_rate = sample_rate
+        self.last_decode_ms: float = 0.0
+        self.last_audio_sec: float = 0.0
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model_path),
+            tokens=_find_tokens(model_dir),
+            num_threads=num_threads,
+            sample_rate=sample_rate,
+            feature_dim=feature_dim,
+            provider=provider,
+            language=language,
+            use_itn=use_itn,
+        )
+
+    def new_stream(self) -> Dict:
+        return {"chunks": [], "speech_start": None, "total": 0}
+
+    def accept(self, stream: Dict, samples: np.ndarray) -> None:
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.size == 0:
+            return
+        stream["chunks"].append(arr)
+        stream["total"] += int(arr.size)
+
+    def decode(self, stream: Dict) -> None:
+        pass
+
+    def partial_text(self, stream: Dict) -> str:
+        return ""
+
+    def finalize(self, stream: Dict) -> str:
+        import time
+
+        chunks = stream.get("chunks") if isinstance(stream, dict) else None
+        if not chunks:
+            return ""
+        audio = np.concatenate(chunks)
+        speech_start = stream.get("speech_start")
+        if speech_start is not None:
+            pre_roll = int(0.25 * self.sample_rate)
+            start = max(0, int(speech_start) - pre_roll)
+            audio = audio[start:]
+        if audio.size == 0:
+            return ""
+        self.last_audio_sec = float(audio.size) / float(self.sample_rate)
+        t0 = time.monotonic()
+        off_stream = self._recognizer.create_stream()
+        off_stream.accept_waveform(self.sample_rate, audio)
+        self._recognizer.decode_stream(off_stream)
+        text = str(off_stream.result.text).strip()
+        self.last_decode_ms = (time.monotonic() - t0) * 1000.0
+        stream["chunks"].clear()
+        stream["speech_start"] = None
+        stream["total"] = 0
+        return text
+
+    def is_endpoint(self, stream: Dict) -> bool:
+        return False
+
+
 class VadSegmenter:
     """silero-vad 语音段切分。model_path 为 None 或文件缺失时不可用时返回 segments= []。"""
 
@@ -85,6 +177,7 @@ class VadSegmenter:
         self,
         model_path: Optional[str | Path],
         sample_rate: int = 16000,
+        threshold: float = 0.35,
         min_silence_duration: float = 0.6,
         min_speech_duration: float = 0.25,
         max_speech_duration: float = 15.0,
@@ -106,6 +199,7 @@ class VadSegmenter:
 
         silero = sherpa_onnx.SileroVadModelConfig(
             model=str(model_path),
+            threshold=threshold,
             min_silence_duration=min_silence_duration,
             min_speech_duration=min_speech_duration,
             max_speech_duration=max_speech_duration,
@@ -152,6 +246,14 @@ class VadSegmenter:
             self._vad.pop()
         return segments
 
+    def reset(self) -> None:
+        if self._vad is None:
+            return
+        if hasattr(self._vad, "reset"):
+            self._vad.reset()
+        else:
+            self.flush()
+
 
 class AsrPipeline:
     """KWS 唤醒 → VAD + 流式 ASR → final 的状态机。"""
@@ -165,7 +267,7 @@ class AsrPipeline:
         asr: StreamingAsrEngine,
         vad: Optional[VadSegmenter] = None,
         max_record_sec: float = 6.0,
-        post_speech_silence_sec: float = 0.15,
+        post_speech_silence_sec: float = 0.35,
     ):
         self.kws = kws
         self.asr = asr
@@ -177,6 +279,7 @@ class AsrPipeline:
         self._recorded = 0
         self._speech_seen = False
         self._silence_samples = 0
+        self.last_finalize_reason: str = ""
 
     # ------------------------------------------------------------------ #
     def feed(self, samples: np.ndarray) -> List[Dict]:
@@ -198,23 +301,30 @@ class AsrPipeline:
 
         if self.vad is not None and self.vad.available:
             segs = self.vad.feed(samples)
-            if self.vad.is_speech_detected() or segs or text:
+            speech_now = self.vad.is_speech_detected()
+            if (speech_now or segs or text) and not self._speech_seen:
                 self._speech_seen = True
-            if self._speech_seen and not self.vad.is_speech_detected():
+                if isinstance(self._stream, dict) and self._stream.get("speech_start") is None:
+                    self._stream["speech_start"] = max(0, int(self._stream.get("total", 0)) - len(samples))
+            if self._speech_seen and not speech_now:
                 self._silence_samples += len(samples)
-                if segs or self._silence_samples > self.post_speech_silence_samples:
-                    events.extend(self._finalize())
+                if segs:
+                    events.extend(self._finalize(reason="vad_seg"))
+                elif self._silence_samples > self.post_speech_silence_samples:
+                    events.extend(self._finalize(reason="vad_silence"))
             else:
                 self._silence_samples = 0
 
         if self.state == self.RECORDING and self._recorded >= self.max_record_samples:
-            events.extend(self._finalize())
+            events.extend(self._finalize(reason="max_record"))
         return events
 
     # ------------------------------------------------------------------ #
     def _start_recording(self) -> None:
         if self.vad is not None and self.vad.available:
             self.vad.flush()
+            if hasattr(self.vad, "reset"):
+                self.vad.reset()
         self.state = self.RECORDING
         self._stream = self.asr.new_stream()
         self._recorded = 0
@@ -225,6 +335,8 @@ class AsrPipeline:
         """Abort current ASR recording without emitting a final transcript."""
         if self.vad is not None and self.vad.available:
             self.vad.flush()
+            if hasattr(self.vad, "reset"):
+                self.vad.reset()
         if self._stream is not None:
             try:
                 self.asr.finalize(self._stream)
@@ -236,8 +348,9 @@ class AsrPipeline:
         self._speech_seen = False
         self._silence_samples = 0
 
-    def _finalize(self) -> List[Dict]:
+    def _finalize(self, reason: str = "") -> List[Dict]:
         events: List[Dict] = []
+        self.last_finalize_reason = reason
         if self.vad is not None and self.vad.available:
             self.vad.flush()
         text = self.asr.finalize(self._stream) if self._stream is not None else ""
@@ -250,5 +363,5 @@ class AsrPipeline:
     def flush(self) -> List[Dict]:
         """输入流结束时调用，强制 finalize。"""
         if self.state == self.RECORDING:
-            return self._finalize()
+            return self._finalize(reason="flush")
         return []

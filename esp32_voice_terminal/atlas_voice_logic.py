@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import http.client
 import json
 import re
@@ -30,8 +31,17 @@ UNSUPPORTED_NAV_REPLIES = {
 
 _RELAX_PHRASES = frozenset({
     "卸力",
+    "泄力",
+    "械力",
+    "松力",
+    "解力",
     "机械臂卸力",
+    "机械臂泄力",
+    "机械臂械力",
+    "机械预械力",
     "手臂卸力",
+    "手臂泄力",
+    "手臂械力",
     "给机械臂卸力",
     "帮机械臂卸力",
     "放松手臂",
@@ -49,18 +59,42 @@ _RELAX_PHRASES = frozenset({
 _ENABLE_PHRASES = frozenset({
     "上力",
     "机械臂上力",
+    "机械必上力",
+    "机械臂上利",
+    "机械必上利",
+    "机械臂上面",
     "手臂上力",
+    "手臂上利",
     "给机械臂上力",
     "锁紧机械臂",
     "锁定机械臂",
     "机械臂锁紧",
+    "机械臂锁上",
+    "锁住机械臂",
+    "锁住手臂",
+    "锁臂",
     "锁定手臂",
     "开启力矩",
     "保持姿态",
     "恢复力矩",
 })
 
+_RESET_SHORTCUT_PHRASES = frozenset({
+    "归位",
+    "复位",
+    "回原点",
+    "回初始位置",
+})
+
 _STOP_SHORTCUT_PHRASES = frozenset({
+    "停",
+    "先停",
+    "停一下",
+    "等一下",
+    "暂停一下",
+    "别跟",
+    "别跟了",
+    "别跟着了",
     "急停",
     "紧急停止",
     "别动",
@@ -72,6 +106,12 @@ _STOP_SHORTCUT_PHRASES = frozenset({
 })
 
 _BATTERY_SHORTCUT_PHRASES = frozenset({
+    "电量",
+    "查电",
+    "电量多少",
+    "还有电吗",
+    "多少电",
+    "电池电压",
     "查电量",
     "查一下电量",
     "看看电量",
@@ -160,6 +200,15 @@ def match_bridge_shortcut(text: str) -> dict[str, Any] | None:
             "ok": True,
             "reply": "好的，正在给机械臂上力。",
         }
+    if norm in _RESET_SHORTCUT_PHRASES or stripped in _RESET_SHORTCUT_PHRASES:
+        return {
+            "kind": "command",
+            "task_id": "arm_reset",
+            "params": {},
+            "source": "shortcut",
+            "ok": True,
+            "reply": "好的，机械臂归位。",
+        }
 
     if norm in {"开始示教", "开始录制示教", "录制示教"}:
         return {"kind": "demo", "action": "start", "reply": "好的，开始录制示教。"}
@@ -184,6 +233,194 @@ def match_bridge_shortcut(text: str) -> dict[str, Any] | None:
                 "ok": True,
                 "reply": f"好的，去抓{label}。",
             }
+    return None
+
+
+# Fallback toneless pinyin table for core robot command characters (used if pypinyin is absent).
+_FALLBACK_PINYIN_MAP: dict[str, str] = {
+    "机": "ji", "械": "xie", "界": "jie", "臂": "bi", "碧": "bi", "必": "bi", "闭": "bi",
+    "卸": "xie", "泄": "xie", "谢": "xie", "血": "xue", "力": "li", "丽": "li", "利": "li",
+    "礼": "li", "上": "shang", "手": "shou", "收": "shou", "起": "qi", "洗": "xi",
+    "归": "gui", "位": "wei", "为": "wei", "微": "wei", "复": "fu", "折": "zhe", "叠": "die",
+    "放": "fang", "下": "xia", "松": "song", "停": "ting", "止": "zhi", "急": "ji",
+    "电": "dian", "量": "liang", "多": "duo", "少": "shao", "压": "ya", "查": "cha",
+    "跟": "gen", "等": "deng", "我": "wo", "走": "zou", "着": "zhe", "别": "bie", "来": "lai",
+    "激": "ji", "光": "guang", "笔": "bi", "模": "mo", "式": "shi", "红": "hong", "点": "dian",
+    "抓": "zhua", "取": "qu", "固": "gu", "体": "ti", "胶": "jiao", "棒": "bang",
+    "重": "chong", "新": "xin", "再": "zai", "次": "ci", "状": "zhuang", "态": "tai",
+    "汇": "hui", "报": "bao", "锁": "suo", "定": "ding", "紧": "jin", "住": "zhu",
+    "小": "xiao", "车": "che", "开": "kai", "始": "shi", "结": "jie", "束": "shu",
+}
+
+
+def _to_pinyin_str(text: str) -> str:
+    try:
+        from pypinyin import Style, lazy_pinyin
+
+        return "".join(lazy_pinyin(text, style=Style.NORMAL)).lower()
+    except Exception:
+        return "".join(_FALLBACK_PINYIN_MAP.get(ch, ch) for ch in text).lower()
+
+
+# (canonical_phrase, task_id, params, reply)
+_PHONETIC_COMMANDS: tuple[tuple[str, str, dict[str, Any], str], ...] = (
+    ("机械臂卸力", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("手臂卸力", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("小车卸力", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("放松机械臂", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("放松手臂", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("关闭力矩", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("卸载力矩", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("卸力", "arm_relax", {}, "好的，正在给机械臂卸力。"),
+    ("机械臂上力", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("手臂上力", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("锁定机械臂", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("锁住机械臂", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("锁紧机械臂", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("锁定手臂", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("锁住手臂", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("开启力矩", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("上力", "arm_enable", {}, "好的，正在给机械臂上力。"),
+    ("机械臂归位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("手臂归位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("机械臂复位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("手臂复位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("归位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("复位", "arm_reset", {}, "好的，机械臂归位。"),
+    ("收起手臂", "arm_fold", {}, "好的，收起手臂。"),
+    ("收起机械臂", "arm_fold", {}, "好的，收起手臂。"),
+    ("折叠手臂", "arm_fold", {}, "好的，收起手臂。"),
+    ("折叠机械臂", "arm_fold", {}, "好的，收起手臂。"),
+    ("收臂", "arm_fold", {}, "好的，收起手臂。"),
+    ("张开夹爪", "place", {}, "好的，放下。"),
+    ("松开夹爪", "place", {}, "好的，放下。"),
+    ("放下", "place", {}, "好的，放下。"),
+    ("松手", "place", {}, "好的，放下。"),
+    ("小车停下", "stop_all", {}, "停好了。"),
+    ("小车急停", "stop_all", {}, "停好了。"),
+    ("紧急停止", "stop_all", {}, "停好了。"),
+    ("停止", "stop_all", {}, "停好了。"),
+    ("急停", "stop_all", {}, "停好了。"),
+    ("电量多少", "query_battery", {}, "正在查询电量。"),
+    ("电压多少", "query_battery", {}, "正在查询电量。"),
+    ("还有多少电", "query_battery", {}, "正在查询电量。"),
+    ("查电量", "query_battery", {}, "正在查询电量。"),
+    ("跟着我", "follow_start", {}, "好，我跟着你。"),
+    ("跟着我走", "follow_start", {}, "好，我跟着你。"),
+    ("跟我走", "follow_start", {}, "好，我跟着你。"),
+    ("跟我来", "follow_start", {}, "好，我跟着你。"),
+    ("跟上我", "follow_start", {}, "好，我跟着你。"),
+    ("跟上", "follow_start", {}, "好，我跟着你。"),
+    ("跟住我", "follow_start", {}, "好，我跟着你。"),
+    ("开始跟随", "follow_start", {}, "好，我跟着你。"),
+    ("跟随我", "follow_start", {}, "好，我跟着你。"),
+    ("停止跟随", "follow_stop", {}, "好的，我停止跟随。"),
+    ("别跟了", "follow_stop", {}, "好的，我停止跟随。"),
+    ("激光笔模式", "laser_start", {}, "好的，开启激光笔模式。"),
+    ("红点模式", "laser_start", {}, "好的，开启激光笔模式。"),
+    ("跟踪激光", "laser_start", {}, "好的，开启激光笔模式。"),
+    ("关闭激光", "laser_stop", {}, "好的，关闭激光笔模式。"),
+    ("停止激光", "laser_stop", {}, "好的，关闭激光笔模式。"),
+    ("抓起固体胶", "grasp", {"object": "gluestick"}, "好的，去抓固体胶。"),
+    ("抓取固体胶", "grasp", {"object": "gluestick"}, "好的，去抓固体胶。"),
+    ("拿起固体胶", "grasp", {"object": "gluestick"}, "好的，去抓固体胶。"),
+    ("抓固体胶", "grasp", {"object": "gluestick"}, "好的，去抓固体胶。"),
+    ("抓胶棒", "grasp", {"object": "gluestick"}, "好的，去抓固体胶。"),
+    ("抓取", "grasp", {}, "好的，开始抓取。"),
+    ("重新抓取", "grasp_retry", {}, "好的，重新抓取。"),
+    ("再抓一次", "grasp_retry", {}, "好的，重新抓取。"),
+    ("汇报状态", "report_status", {}, ""),
+    ("当前状态", "report_status", {}, ""),
+)
+
+_PHONETIC_NEGATIONS = ("不要", "不想", "不用", "先别", "暂时不", "不是", "别")
+_PHONETIC_CACHE: list[tuple[str, str, str, dict[str, Any], str]] | None = None
+
+
+def _get_phonetic_entries() -> list[tuple[str, str, str, dict[str, Any], str]]:
+    global _PHONETIC_CACHE
+    if _PHONETIC_CACHE is None:
+        _PHONETIC_CACHE = [
+            (phrase, _to_pinyin_str(phrase), tid, params, reply)
+            for phrase, tid, params, reply in _PHONETIC_COMMANDS
+        ]
+    return _PHONETIC_CACHE
+
+
+def match_phonetic_command(text: str) -> dict[str, Any] | None:
+    """Match noisy Chinese ASR transcripts to robot commands via toneless pinyin."""
+    norm = _norm(text)
+    if not norm:
+        return None
+    stripped = re.sub(r"^(?:请|帮我|麻烦你|麻烦|能不能|给我|快点|赶紧)+", "", norm)
+    stripped = re.sub(r"(?:一下|吧|呀|啊|好吗|行吗)+$", "", stripped)
+    if not stripped or len(stripped) > 10:
+        return None
+
+    # Guard against negations (allow exact "别动"/"别跟了").
+    if stripped not in {"别动", "别跟了"} and any(neg in stripped for neg in _PHONETIC_NEGATIONS):
+        return None
+
+    py = _to_pinyin_str(stripped)
+    if not py:
+        return None
+
+    entries = _get_phonetic_entries()
+
+    # Pass 1: exact toneless pinyin match.
+    for _phrase, cand_py, tid, params, reply in entries:
+        if py == cand_py:
+            return {
+                "kind": "command",
+                "task_id": tid,
+                "params": dict(params),
+                "source": "phonetic",
+                "ok": True,
+                "reply": reply,
+            }
+
+    # Pass 2: exact pinyin substring match for >= 4-char canonical phrases.
+    for phrase, cand_py, tid, params, reply in entries:
+        if len(phrase) >= 4 and cand_py in py:
+            return {
+                "kind": "command",
+                "task_id": tid,
+                "params": dict(params),
+                "source": "phonetic",
+                "ok": True,
+                "reply": reply,
+            }
+
+    # Pass 3: fuzzy pinyin similarity (requires >= 3 chars, ratio >= 0.80, margin >= 0.05).
+    if len(stripped) >= 3:
+        best_score = 0.0
+        best_entry = None
+        second_diff_tid_score = 0.0
+        scores_by_tid: dict[str, float] = {}
+        for phrase, cand_py, tid, params, reply in entries:
+            if len(phrase) < 3 or abs(len(stripped) - len(phrase)) > 2:
+                continue
+            ratio = SequenceMatcher(None, py, cand_py).ratio()
+            if ratio > scores_by_tid.get(tid, 0.0):
+                scores_by_tid[tid] = ratio
+            if ratio > best_score:
+                best_score = ratio
+                best_entry = (tid, params, reply)
+        if best_entry is not None and best_score >= 0.80:
+            best_tid = best_entry[0]
+            for tid, sc in scores_by_tid.items():
+                if tid != best_tid and sc > second_diff_tid_score:
+                    second_diff_tid_score = sc
+            if best_score - second_diff_tid_score >= 0.05:
+                tid, params, reply = best_entry
+                return {
+                    "kind": "command",
+                    "task_id": tid,
+                    "params": dict(params),
+                    "source": "phonetic",
+                    "ok": True,
+                    "reply": reply,
+                }
     return None
 
 

@@ -15,6 +15,7 @@ import argparse
 import http.client
 import json
 import queue
+import re
 import signal
 import socket
 import sys
@@ -35,6 +36,7 @@ from atlas_voice_logic import (
     build_status_report,
     execute_demo_shortcut,
     match_bridge_shortcut,
+    match_phonetic_command,
 )
 
 SAMPLE_RATE = 16000
@@ -49,8 +51,9 @@ def add_voice_control_to_path(voice_root: Path) -> None:
         sys.path.insert(0, root_str)
 
 
-SYSTEM_PROMPT = "你是机器人小车助手，用简短自然的中文口语回答，不超过25字。"
+SYSTEM_PROMPT = "你是机器人小车助手，只做简短中文闲聊，不超过20字。不要假装执行了移动、停止、跟随或抓取动作。"
 SPLIT_PUNCT = set("，。！？；,!?;：:\n")
+_EMPTY_PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:~～·…\"'“”‘’（）()\[\]【】]+")
 
 
 _LLAMA_STREAM_LOCK = threading.Lock()
@@ -397,7 +400,8 @@ def main() -> None:
     parser.add_argument("--no-kws", action="store_true", help="跳过唤醒词，直接进行流式语音识别")
     parser.add_argument("--wake-reply", default="我在")
     parser.add_argument("--mic-gain", type=float, default=1.0, help="软件麦克风增益（默认 1.0 保持原波形）")
-    parser.add_argument("--max-record-sec", type=float, default=5.0, help="唤醒后单次指令最长录音秒数")
+    parser.add_argument("--max-record-sec", type=float, default=3.8, help="唤醒后单次指令最长录音秒数")
+    parser.add_argument("--asr-backend", choices=("auto", "sensevoice", "zipformer"), default="auto")
     parser.add_argument("--kws-threads", type=int, default=1)
     parser.add_argument("--asr-threads", type=int, default=2)
     args = parser.parse_args()
@@ -405,7 +409,7 @@ def main() -> None:
     voice_root = Path(args.voice_root)
     add_voice_control_to_path(voice_root)
 
-    from voice_control.asr_engine import AsrPipeline, StreamingAsrEngine, VadSegmenter
+    from voice_control.asr_engine import AsrPipeline, OfflineSenseVoiceAsrEngine, StreamingAsrEngine, VadSegmenter
     from voice_control.audio_source import resample_linear
     from voice_control.command_rules import CommandCatalog
     from voice_control.feedback_policy import LocalLlamaStyleClient, render_feedback
@@ -437,12 +441,31 @@ def main() -> None:
             keywords_file=voice_root / "configs" / "keywords.txt",
             num_threads=args.kws_threads,
         )
-    asr = StreamingAsrEngine(
-        models_dir / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
-        num_threads=args.asr_threads,
+    sv_dir = models_dir / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    use_sensevoice = args.asr_backend == "sensevoice" or (
+        args.asr_backend == "auto" and (sv_dir / "model.int8.onnx").is_file()
     )
-    vad = VadSegmenter(models_dir / "silero_vad_v4.onnx")
-    pipeline = AsrPipeline(kws, asr, vad=vad, max_record_sec=args.max_record_sec)
+    if use_sensevoice:
+        asr_backend = "sensevoice"
+        asr = OfflineSenseVoiceAsrEngine(
+            sv_dir,
+            num_threads=args.asr_threads,
+            language="zh",
+            use_itn=True,
+        )
+    else:
+        asr_backend = "zipformer"
+        asr = StreamingAsrEngine(
+            models_dir / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+            num_threads=args.asr_threads,
+        )
+    vad = VadSegmenter(
+        models_dir / "silero_vad_v4.onnx",
+        threshold=0.32,
+        min_silence_duration=0.28,
+        min_speech_duration=0.12,
+    )
+    pipeline = AsrPipeline(kws, asr, vad=vad, max_record_sec=args.max_record_sec, post_speech_silence_sec=0.12)
 
     speaker = None
     if args.tts_mode == "esp":
@@ -481,7 +504,7 @@ def main() -> None:
 
     print(
         f"[VOICE] Bridge ready: mic=127.0.0.1:{args.mic_port} -> spk={args.speaker_host}:{args.speaker_port} "
-        f"(require_wake={not args.no_kws}, kws_t={args.kws_threads}, asr_t={args.asr_threads})",
+        f"(require_wake={not args.no_kws}, asr={asr_backend}, kws_t={args.kws_threads}, asr_t={args.asr_threads})",
         flush=True,
     )
 
@@ -499,7 +522,133 @@ def main() -> None:
             if active_chat_cancel is not None:
                 active_chat_cancel.set()
 
-    def _handle_route_and_chat_async(text: str) -> None:
+    def _dispatch_matched_outcome(text: str, outcome) -> None:
+        reply = outcome.reply
+        source = outcome.source
+        if outcome.command_id in STOP_INTERRUPT_COMMANDS or outcome.command_id == "arm_relax":
+            _cancel_active_chat()
+
+        if outcome.command_id in UNSUPPORTED_NAV_REPLIES:
+            reply = UNSUPPORTED_NAV_REPLIES[outcome.command_id]
+            record = {
+                "timestamp": time.time(),
+                "text": text,
+                "ok": False,
+                "source": "unsupported_nav",
+                "task_id": outcome.command_id,
+                "params": outcome.params,
+                "reply": reply,
+            }
+            try:
+                write_command_record(command_out, record)
+            except OSError:
+                pass
+            subtitle.update(f"听:{text}", f"答:{reply}")
+            print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
+            if speaker is not None:
+                speaker.say(reply)
+            return
+
+        if outcome.command_id == "report_status":
+            reply = build_status_report(work_dir)
+            record = {
+                "timestamp": time.time(),
+                "text": text,
+                "ok": True,
+                "source": source,
+                "task_id": "report_status",
+                "params": {},
+                "reply": reply,
+            }
+            try:
+                write_command_record(command_out, record)
+            except OSError:
+                pass
+            subtitle.update(f"听:{text}", f"答:{reply}")
+            print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
+            if speaker is not None:
+                speaker.say(reply)
+            return
+
+        if outcome.command_id == "query_battery":
+            executor_alive = (work_dir / "arm_status.json").is_file()
+            record = {
+                "timestamp": time.time(),
+                "text": text,
+                "ok": True,
+                "source": source,
+                "task_id": "query_battery",
+                "params": {},
+                "reply": reply,
+            }
+            try:
+                write_command_record(command_out, record)
+            except OSError:
+                pass
+            subtitle.update(f"听:{text}", "查询电量中…" if executor_alive else f"答:{reply}")
+            print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
+            if speaker is not None and not executor_alive:
+                speaker.say(reply)
+            return
+
+        if outcome.command_id in STOP_INTERRUPT_COMMANDS:
+            record = {
+                "timestamp": time.time(),
+                "text": text,
+                "ok": True,
+                "source": source,
+                "task_id": outcome.command_id,
+                "params": outcome.params,
+                "reply": render_feedback("stopped_confirmed", None).text,
+            }
+            try:
+                write_command_record(command_out, record)
+            except OSError:
+                pass
+            if speaker is not None:
+                speaker.cancel()
+                speaker.say(record["reply"])
+            subtitle.update(f"听:{text}", f"答:{record['reply']}")
+            print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
+            return
+
+        if not reply:
+            reply = catalog.fallback_reply
+        subtitle.update(f"听:{text}", f"答:{reply}")
+        record = {
+            "timestamp": time.time(),
+            "text": text,
+            "ok": True,
+            "source": source,
+            "task_id": outcome.command_id,
+            "params": outcome.params,
+            "reply": reply,
+        }
+        print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
+        try:
+            write_command_record(command_out, record)
+        except OSError:
+            pass
+        if speaker is not None:
+            speaker.say(reply)
+
+    def _match_fast_outcome(text: str):
+        outcome = router.route(text)
+        if not outcome.ok:
+            phonetic = match_phonetic_command(text)
+            if phonetic is not None:
+                from types import SimpleNamespace
+
+                outcome = SimpleNamespace(
+                    ok=True,
+                    command_id=phonetic["task_id"],
+                    params=phonetic["params"],
+                    source=phonetic["source"],
+                    reply=phonetic["reply"],
+                )
+        return outcome
+
+    def _handle_route_and_chat_async(text: str, pre_outcome=None) -> None:
         nonlocal active_chat_cancel
         cancel_ev = threading.Event()
         with chat_cancel_lock:
@@ -507,98 +656,17 @@ def main() -> None:
                 active_chat_cancel.set()
             active_chat_cancel = cancel_ev
         try:
-            outcome = router.route(text)
+            outcome = pre_outcome if pre_outcome is not None else _match_fast_outcome(text)
             if cancel_ev.is_set():
                 return
+            if outcome.ok:
+                _dispatch_matched_outcome(text, outcome)
+                return
+
             reply = outcome.reply
             source = outcome.source
             streamed_already = False
-
-            if outcome.ok and outcome.command_id in UNSUPPORTED_NAV_REPLIES:
-                reply = UNSUPPORTED_NAV_REPLIES[outcome.command_id]
-                record = {
-                    "timestamp": time.time(),
-                    "text": text,
-                    "ok": False,
-                    "source": "unsupported_nav",
-                    "task_id": outcome.command_id,
-                    "params": outcome.params,
-                    "reply": reply,
-                }
-                try:
-                    write_command_record(command_out, record)
-                except OSError:
-                    pass
-                subtitle.update(f"听:{text}", f"答:{reply}")
-                print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
-                if speaker is not None:
-                    speaker.say(reply)
-                return
-
-            if outcome.ok and outcome.command_id == "report_status":
-                reply = build_status_report(work_dir)
-                record = {
-                    "timestamp": time.time(),
-                    "text": text,
-                    "ok": True,
-                    "source": source,
-                    "task_id": "report_status",
-                    "params": {},
-                    "reply": reply,
-                }
-                try:
-                    write_command_record(command_out, record)
-                except OSError:
-                    pass
-                subtitle.update(f"听:{text}", f"答:{reply}")
-                print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
-                if speaker is not None:
-                    speaker.say(reply)
-                return
-
-            if outcome.ok and outcome.command_id == "query_battery":
-                executor_alive = (work_dir / "arm_status.json").is_file()
-                record = {
-                    "timestamp": time.time(),
-                    "text": text,
-                    "ok": True,
-                    "source": source,
-                    "task_id": "query_battery",
-                    "params": {},
-                    "reply": reply,
-                }
-                try:
-                    write_command_record(command_out, record)
-                except OSError:
-                    pass
-                subtitle.update(f"听:{text}", "查询电量中…" if executor_alive else f"答:{reply}")
-                print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
-                if speaker is not None and not executor_alive:
-                    speaker.say(reply)
-                return
-
-            if outcome.ok and outcome.command_id in STOP_INTERRUPT_COMMANDS:
-                record = {
-                    "timestamp": time.time(),
-                    "text": text,
-                    "ok": True,
-                    "source": source,
-                    "task_id": outcome.command_id,
-                    "params": outcome.params,
-                    "reply": render_feedback("stopped_confirmed", None).text,
-                }
-                try:
-                    write_command_record(command_out, record)
-                except OSError:
-                    pass
-                if speaker is not None:
-                    speaker.cancel()
-                    speaker.say(record["reply"])
-                subtitle.update(f"听:{text}", f"答:{record['reply']}")
-                print(f"[FINAL] {json.dumps(record, ensure_ascii=False)}", flush=True)
-                return
-
-            if not outcome.ok and args.llama_url:
+            if args.llama_url:
                 shown_reply = []
 
                 def _on_seg(seg):
@@ -627,7 +695,7 @@ def main() -> None:
             record = {
                 "timestamp": time.time(),
                 "text": text,
-                "ok": outcome.ok,
+                "ok": False,
                 "source": source,
                 "task_id": outcome.command_id,
                 "params": outcome.params,
@@ -728,8 +796,20 @@ def main() -> None:
                 elif etype == "final":
                     last_partial = ""
                     text = (event.get("text") or "").strip()
-                    if not text:
+                    if not text or not _EMPTY_PUNCT_RE.sub("", text):
                         continue
+                    decode_ms = getattr(asr, "last_decode_ms", 0.0)
+                    audio_s = getattr(asr, "last_audio_sec", 0.0)
+                    end_reason = getattr(pipeline, "last_finalize_reason", "")
+                    if decode_ms > 0.0:
+                        details = f"{decode_ms:.0f} ms"
+                        if audio_s > 0.0:
+                            details += f", audio={audio_s:.2f}s"
+                        if end_reason:
+                            details += f", end={end_reason}"
+                        print(f"[ASR] '{text}' ({details})", flush=True)
+                    else:
+                        print(f"[ASR] '{text}'", flush=True)
 
                     shortcut = match_bridge_shortcut(text)
                     if shortcut and shortcut["kind"] == "demo":
@@ -768,8 +848,16 @@ def main() -> None:
                             speaker.say(shortcut["reply"])
                         continue
 
-                    subtitle.update(f"听:{text}", "思考中…")
-                    llm_pool.submit(_handle_route_and_chat_async, text)
+                    if not args.enable_llm_intent:
+                        fast_outcome = _match_fast_outcome(text)
+                        if fast_outcome.ok:
+                            _dispatch_matched_outcome(text, fast_outcome)
+                            continue
+                        subtitle.update(f"听:{text}", "思考中…")
+                        llm_pool.submit(_handle_route_and_chat_async, text, fast_outcome)
+                    else:
+                        subtitle.update(f"听:{text}", "思考中…")
+                        llm_pool.submit(_handle_route_and_chat_async, text)
     finally:
         _cancel_active_chat()
         llm_pool.shutdown(wait=False)

@@ -11,7 +11,7 @@
     * laser_start  ("激光笔模式/指引模式")    -> 开启红点激光指引跟随
     * laser_stop   ("关闭指引模式")           -> 停止并释放硬件
     * stop_all / pause / resume              -> 紧急停止 / 暂停 / 恢复
-- 空闲（idle）状态下完全释放 /dev/video0 和舵机串口，与手柄遥控、SmolVLA 数据采集零冲突。
+- 空闲（idle）状态下完全释放腕部/前视摄像头和舵机串口，与手柄遥控、SmolVLA 数据采集零冲突。
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import signal
 import socket
 import sys
@@ -76,7 +77,58 @@ def write_json(path, payload):
     tmp.replace(path)
 
 
-def open_front_camera(index: int, width: int = 640, height: int = 480, fps: int = 15):
+def rotate_frame(frame: np.ndarray, degrees: int) -> np.ndarray:
+    """Rotate BGR frame clockwise by 0/90/180/270 degrees."""
+    deg = int(degrees) % 360
+    if deg == 90:
+        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    if deg == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    if deg == 270:
+        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame
+
+
+def load_follow_pose(path: str | Path) -> tuple[Optional[dict[str, float]], Optional[int]]:
+    """Load calibrated follow look-ahead arm pose and optional rotation from JSON."""
+    data = read_json(path, None)
+    if not isinstance(data, dict):
+        return None, None
+    pose_src = data.get("pose") if isinstance(data.get("pose"), dict) else data
+    pose: dict[str, float] = {}
+    for joint in ARM_JOINTS:
+        if joint in pose_src:
+            try:
+                pose[joint] = float(pose_src[joint])
+            except (TypeError, ValueError):
+                continue
+    if not pose:
+        return None, None
+    rot: Optional[int] = None
+    if "rotate" in data:
+        try:
+            cand = int(data["rotate"])
+            if cand in (0, 90, 180, 270):
+                rot = cand
+        except (TypeError, ValueError):
+            rot = None
+    return pose, rot
+
+
+def save_follow_pose(path: str | Path, pose: dict[str, float], rotate: int = 0) -> None:
+    """Save calibrated follow look-ahead arm pose and image rotation to JSON."""
+    clean_pose = {joint: round(float(pose[joint]), 2) for joint in ARM_JOINTS if joint in pose}
+    write_json(
+        path,
+        {
+            "pose": clean_pose,
+            "rotate": int(rotate),
+            "updated_at": time.time(),
+        },
+    )
+
+
+def open_camera(index: int, width: int = 640, height: int = 480, fps: int = 15):
     try:
         from atlas_demo_recorder import open_v4l2_camera
 
@@ -90,10 +142,15 @@ def open_front_camera(index: int, width: int = 640, height: int = 480, fps: int 
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
 
+
+def open_front_camera(index: int, width: int = 640, height: int = 480, fps: int = 15):
+    return open_camera(index, width=width, height=height, fps=fps)
+
 DEFAULT_M1_VISION_ROOT = Path("/root/ascend-multimodal-robot/m1_ws/src/m1_vision")
 DEFAULT_MODEL_PATH = Path("/root/models/yolov8n-pose_640.om")
 DEFAULT_VOICE_CMD_PATH = Path("/root/so101-lekiwi/last_voice_command.json")
 DEFAULT_STATUS_PATH = Path("/root/so101-lekiwi/visual_follow_status.json")
+DEFAULT_FOLLOW_POSE_PATH = Path("/root/so101-lekiwi/follow_pose.json")
 
 ARM_JOINTS = (
     "arm_shoulder_pan.pos",
@@ -139,17 +196,17 @@ class FollowConfig:
     frame_width: int = 640
     frame_height: int = 480
     # 人体跟随参数
-    target_h_ratio: float = 0.58
+    target_h_ratio: float = 0.72
     min_h_ratio: float = 0.35
-    max_h_ratio: float = 0.78
+    max_h_ratio: float = 0.88
     h_ratio_step: float = 0.08
     person_x_deadband: float = 0.08
-    person_z_deadband: float = 0.06
-    kp_linear: float = 0.45
-    kp_angular: float = 55.0
-    max_linear_fwd: float = 0.16
-    max_linear_rev: float = 0.08
-    max_angular: float = 45.0
+    person_z_deadband: float = 0.05
+    kp_linear: float = 0.95
+    kp_angular: float = 75.0
+    max_linear_fwd: float = 0.30
+    max_linear_rev: float = 0.16
+    max_angular: float = 65.0
     # 激光红点跟随参数
     laser_target_v_ratio: float = 0.78
     laser_x_deadband: float = 0.07
@@ -157,7 +214,7 @@ class FollowConfig:
     laser_kp_linear: float = 0.35
     laser_kp_angular: float = 50.0
     # 平滑与丢失处理
-    ema_alpha: float = 0.45
+    ema_alpha: float = 0.65
     lost_coast_sec: float = 0.6
     lost_search_sec: float = 3.5
     search_angular: float = 18.0
@@ -205,6 +262,67 @@ def select_person_target(
     return best
 
 
+def fuse_person_detections(
+    primary_dets: Sequence[PersonBox],
+    aux_dets: Sequence[PersonBox],
+    frame_width: int,
+    frame_height: int,
+    front_err_bias: float = 0.0,
+    prev_target: Optional[PersonBox] = None,
+    bias_alpha: float = 0.10,
+    max_bias: float = 0.35,
+) -> tuple[list[PersonBox], float, str]:
+    """Fuse primary (wrist) and auxiliary (front/bottom) person detections.
+
+    Learns horizontal mounting offset `front_err_bias ≈ wrist_err_x - front_err_x`
+    online via EMA when both cameras see a person. Uses the primary (wrist) camera
+    height for distance scale so a narrower-FOV bottom camera does not falsely
+    inflate `h_ratio`, while stabilizing horizontal `cx` and falling back to the
+    bias-corrected auxiliary detection when the primary camera temporarily loses sight.
+    """
+    half_w = 0.5 * max(frame_width, 1)
+    primary = select_person_target(primary_dets, prev_target, frame_width, frame_height) if primary_dets else None
+    aux = max(aux_dets, key=lambda d: d.area) if aux_dets else None
+
+    if primary is not None and aux is not None:
+        w_err_x = (half_w - primary.cx) / half_w
+        f_err_x = (half_w - aux.cx) / half_w
+        raw_bias = w_err_x - f_err_x
+        new_bias = _clamp((1.0 - bias_alpha) * front_err_bias + bias_alpha * raw_bias, -max_bias, max_bias)
+        fused_err_x = 0.75 * w_err_x + 0.25 * (f_err_x + new_bias)
+        fused_cx = _clamp(half_w * (1.0 - fused_err_x), 0.0, float(frame_width))
+        fused_h = primary.height
+        fused_w = primary.width
+        fused_cy = primary.cy
+        x1 = _clamp(fused_cx - 0.5 * fused_w, 0.0, float(frame_width))
+        x2 = _clamp(fused_cx + 0.5 * fused_w, 0.0, float(frame_width))
+        y1 = _clamp(fused_cy - 0.5 * fused_h, 0.0, float(frame_height))
+        y2 = _clamp(fused_cy + 0.5 * fused_h, 0.0, float(frame_height))
+        return (
+            [PersonBox(x1=x1, y1=y1, x2=x2, y2=y2, score=max(primary.score, aux.score))],
+            new_bias,
+            "both",
+        )
+
+    if primary is not None:
+        return [primary], front_err_bias, "wrist"
+
+    if aux is not None:
+        f_err_x = (half_w - aux.cx) / half_w
+        corr_err_x = _clamp(f_err_x + front_err_bias, -1.0, 1.0)
+        corr_cx = _clamp(half_w * (1.0 - corr_err_x), 0.0, float(frame_width))
+        half_bw = 0.5 * aux.width
+        x1 = _clamp(corr_cx - half_bw, 0.0, float(frame_width))
+        x2 = _clamp(corr_cx + half_bw, 0.0, float(frame_width))
+        return (
+            [PersonBox(x1=x1, y1=aux.y1, x2=x2, y2=aux.y2, score=aux.score)],
+            front_err_bias,
+            "front",
+        )
+
+    return [], front_err_bias, "none"
+
+
 def compute_person_velocity(
     target: PersonBox,
     cfg: FollowConfig,
@@ -234,7 +352,10 @@ def compute_person_velocity(
 
     # 目标偏离画面中心过大时先减速转向，避免画大弧线撞障碍
     if vx > 0.0:
-        turn_scale = max(0.0, 1.0 - max(0.0, abs(err_x) - 0.15) / 0.55)
+        if abs(err_x) >= 0.75:
+            turn_scale = 0.0
+        else:
+            turn_scale = max(0.25, 1.0 - max(0.0, abs(err_x) - 0.20) / 0.60)
         vx *= turn_scale
 
     return vx, omega
@@ -462,7 +583,10 @@ class FollowController:
 
 def _ensure_aicpu_cgroup() -> None:
     """Atlas 200I DK A2 上 systemctl daemon-reload 可能清理空的 AICPU cpuset cgroup，
-    导致 acl.rt.set_device 返回 507033；启动 NPU 前自动确保该目录存在。"""
+    且 systemd 默认不设 HOME（TDT HandleAICPUPackage 报错 ret=507033）；
+    启动 NPU 前自动确保 cgroup 与 HOME 均就绪。"""
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = "/root"
     aicpu = Path("/sys/fs/cgroup/cpuset/AICPU")
     ctrl = Path("/sys/fs/cgroup/cpuset/CtrlCPU")
     if not ctrl.is_dir() or aicpu.is_dir():
@@ -568,6 +692,35 @@ class LeKiwiBaseDriver:
         self.arm_hold = {joint: float(obs[joint]) for joint in ARM_JOINTS if joint in obs}
         self.robot = robot
 
+    def read_arm_pose(self) -> dict[str, float]:
+        if self.dry_run or not self.connected:
+            return dict(self.arm_hold)
+        obs = self.robot.get_observation()
+        return {joint: float(obs[joint]) for joint in ARM_JOINTS if joint in obs}
+
+    def move_arm_to_pose(self, target_pose: dict[str, float], duration_s: float = 1.2, hz: float = 25.0) -> None:
+        """Smoothly move the arm to target_pose while holding chassis velocities at zero."""
+        final_pose = dict(self.arm_hold)
+        for joint in ARM_JOINTS:
+            if joint in target_pose:
+                final_pose[joint] = float(target_pose[joint])
+        if self.dry_run or not self.connected:
+            self.arm_hold = final_pose
+            return
+        start_pose = {joint: float(self.arm_hold.get(joint, final_pose.get(joint, 0.0))) for joint in final_pose}
+        steps = max(1, int(duration_s * hz))
+        dt = 1.0 / max(hz, 1.0)
+        for step in range(1, steps + 1):
+            alpha = step / steps
+            interp = {
+                joint: start_pose[joint] + (final_pose[joint] - start_pose[joint]) * alpha
+                for joint in final_pose
+            }
+            self.robot.send_action({**interp, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
+            if step < steps:
+                time.sleep(dt)
+        self.arm_hold = final_pose
+
     def send_velocity(self, vx: float, vy: float, omega: float) -> None:
         if self.dry_run or not self.connected:
             return
@@ -662,21 +815,32 @@ def _is_bus_busy(
     return None
 
 
-def _resolve_front_camera_index(requested: int) -> int:
+def _resolve_camera_index(role: str, requested: int = -1) -> int:
     if requested >= 0:
         return requested
     try:
         from atlas_demo_recorder import resolve_camera_index
 
-        return resolve_camera_index("front")
+        return resolve_camera_index(role)
     except Exception:
-        return 0
+        return 2 if role == "wrist" else 0
+
+
+def _resolve_front_camera_index(requested: int) -> int:
+    return _resolve_camera_index("front", requested)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Atlas 无激光雷达纯视觉跟随（NPU 人体跟随 + 红点指引）")
     parser.add_argument("--mode", choices=("voice", "person", "laser"), default="voice", help="启动模式：voice=常驻等待语音指令, person=立即人体跟随, laser=立即红点跟随")
     parser.add_argument("--camera", type=int, default=-1, help="前视摄像头 V4L2 索引（默认 -1=按 USB VID:PID 自动识别）")
+    parser.add_argument("--person-camera-role", choices=("wrist", "front"), default="wrist", help="人体跟随模式摄像头角色（默认 wrist 腕部摄像头）")
+    parser.add_argument("--laser-camera-role", choices=("front", "wrist"), default="front", help="激光指引模式摄像头角色（默认 front 前视摄像头）")
+    parser.add_argument("--person-camera", type=int, default=-1, help="人体跟随显式 V4L2 索引覆盖（默认 -1=按 role 自动识别）")
+    parser.add_argument("--person-rotate", type=int, choices=(0, 90, 180, 270), default=0, help="人体跟随画面顺时针旋转角度")
+    parser.add_argument("--follow-pose-file", default=str(DEFAULT_FOLLOW_POSE_PATH), help="人体跟随抬臂瞭望姿态 JSON 路径")
+    parser.add_argument("--no-move-arm", action="store_true", help="进入人体跟随时不自动抬臂至 follow_pose")
+    parser.add_argument("--record-follow-pose", action="store_true", help="连接机械臂读取当前姿态保存为 follow_pose.json 后退出")
     parser.add_argument("--model", default=str(DEFAULT_MODEL_PATH), help="YOLOv8n-pose OM 模型路径")
     parser.add_argument("--m1-vision-root", default=str(DEFAULT_M1_VISION_ROOT), help="m1_vision 源码目录")
     parser.add_argument("--port", default=None, help="LeKiwi 舵机串口（留空自动查找 CH343）")
@@ -684,13 +848,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--voice-cmd", default=str(DEFAULT_VOICE_CMD_PATH), help="语音指令 JSON 路径")
     parser.add_argument("--status-out", default=str(DEFAULT_STATUS_PATH), help="状态输出 JSON 路径")
     parser.add_argument("--rate", type=float, default=15.0, help="视觉跟随控制频率 Hz")
-    parser.add_argument("--target-h-ratio", type=float, default=0.58, help="目标人体框占画面高度比")
-    parser.add_argument("--max-linear", type=float, default=0.16, help="最大前进线速度 m/s")
-    parser.add_argument("--max-angular", type=float, default=45.0, help="最大转向角速度 deg/s")
+    parser.add_argument("--target-h-ratio", type=float, default=0.72, help="目标人体框占画面高度比")
+    parser.add_argument("--max-linear", type=float, default=0.30, help="最大前进线速度 m/s")
+    parser.add_argument("--max-angular", type=float, default=65.0, help="最大转向角速度 deg/s")
+    parser.add_argument("--forward-angle-deg", type=float, default=120.0, help="机械臂/相机正前方相对底盘 +x 轴的逆时针夹角（度）；默认 120 对齐三轮 120° 对称")
+    parser.add_argument("--aux-front-camera", action=argparse.BooleanOptionalAction, default=True, help="人体跟随时同时打开底部前视相机作辅助参考与遮挡兜底")
+    parser.add_argument("--keep-npu-warm", action=argparse.BooleanOptionalAction, default=True, help="空闲时保持人体检测 NPU 模型常驻以加速启动，VLA 启动时自动释放")
     parser.add_argument("--no-search", action="store_true", help="目标丢失时不原地慢转寻找")
     parser.add_argument("--dry-run", action="store_true", help="仅运行相机与 NPU 检测并打印速度，不连接底盘电机")
     parser.add_argument("--max-frames", type=int, default=0, help=">0 时运行指定帧数后退出（便于测试）")
     args = parser.parse_args(argv)
+
+    if args.record_follow_pose:
+        rec_driver = LeKiwiBaseDriver(port=args.port, robot_id=args.id, dry_run=args.dry_run)
+        rec_driver.connect()
+        try:
+            pose = rec_driver.read_arm_pose()
+            if not pose:
+                raise RuntimeError("未能读取到机械臂关节位置")
+            save_follow_pose(args.follow_pose_file, pose, rotate=args.person_rotate)
+            print(f"[FOLLOW] Saved follow_pose to {args.follow_pose_file} (rotate={args.person_rotate}): {pose}", flush=True)
+        finally:
+            rec_driver.stop_and_disconnect()
+        return
 
     cfg = FollowConfig(
         target_h_ratio=args.target_h_ratio,
@@ -711,6 +891,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     detector: Optional[NpuPoseDetector] = None
     capture = None
+    capture_role: Optional[str] = None
+    current_primary_idx: int = -1
+    aux_capture = None
+    front_err_bias = 0.0
+    primary_fail_count = 0
+    primary_lost_since: Optional[float] = None
+    last_primary_reopen = 0.0
+    aux_fail_count = 0
+    last_aux_reopen = 0.0
+    arm_in_follow_pose = False
+    pose_rotate: Optional[int] = None
     running = True
 
     def _handle_stop(*_):
@@ -719,6 +910,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
+
+    def _safe_send_velocity(vx_b: float, vy_b: float, omega_b: float) -> None:
+        try:
+            driver.send_velocity(vx_b, vy_b, omega_b)
+        except Exception as exc:
+            print(f"[FOLLOW] send_velocity error: {exc}", flush=True)
+
+    def _try_open_aux_front(primary_idx: int) -> None:
+        nonlocal aux_capture, aux_fail_count
+        if aux_capture is not None:
+            return
+        front_idx = _resolve_camera_index("front", -1)
+        if front_idx != primary_idx:
+            acap = open_camera(front_idx, width=640, height=480, fps=10)
+            if acap.isOpened():
+                aux_capture = acap
+                aux_fail_count = 0
+                print(f"[FOLLOW] Aux front camera /dev/video{front_idx} opened", flush=True)
+            else:
+                acap.release()
+                print(f"[FOLLOW] Aux front camera /dev/video{front_idx} unavailable; using wrist only", flush=True)
 
     def _poll_voice_switch() -> bool:
         nonlocal last_cmd_ts
@@ -736,25 +948,45 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if controller.mode != prev_mode:
             print(f"[FOLLOW] Voice switch: {prev_mode} -> {controller.mode} (task={rec.get('task_id')})", flush=True)
             if controller.mode == "idle":
-                _release_hw()
+                _release_hw(release_npu=not args.keep_npu_warm)
                 write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": None})
             return True
         return False
 
     def _release_hw(release_npu: bool = True):
-        nonlocal capture, detector
+        nonlocal capture, capture_role, current_primary_idx, aux_capture, front_err_bias
+        nonlocal primary_fail_count, primary_lost_since, last_primary_reopen, aux_fail_count, last_aux_reopen
+        nonlocal detector, arm_in_follow_pose, pose_rotate
         driver.stop_and_disconnect()
+        if aux_capture is not None:
+            aux_capture.release()
+            aux_capture = None
+        front_err_bias = 0.0
+        aux_fail_count = 0
+        last_aux_reopen = 0.0
         if capture is not None:
             capture.release()
             capture = None
+        capture_role = None
+        current_primary_idx = -1
+        primary_fail_count = 0
+        primary_lost_since = None
+        last_primary_reopen = 0.0
+        arm_in_follow_pose = False
+        pose_rotate = None
         if release_npu and detector is not None:
             t_rel = time.monotonic()
             detector.close()
             detector = None
             print(f"[FOLLOW] NPU detector released in {(time.monotonic() - t_rel)*1000:.0f} ms", flush=True)
 
-    def _ensure_hw(need_npu: bool) -> bool:
-        nonlocal capture, detector
+    def _ensure_hw(mode: str) -> bool:
+        nonlocal capture, capture_role, current_primary_idx, aux_capture, detector, arm_in_follow_pose, pose_rotate
+        nonlocal primary_fail_count, primary_lost_since, last_aux_reopen
+        need_npu = mode == "person"
+        desired_role = args.person_camera_role if mode == "person" else args.laser_camera_role
+        explicit_idx = (args.person_camera if args.person_camera >= 0 else args.camera) if mode == "person" else args.camera
+
         if not args.dry_run and not driver.connected:
             busy_reason = _is_bus_busy(
                 voice_cmd_path.parent,
@@ -769,23 +1001,70 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 return False
             driver.connect()
             print(f"[FOLLOW] LeKiwi connected (id={args.id})", flush=True)
+
+        if mode == "person" and not args.no_move_arm and not arm_in_follow_pose:
+            loaded_pose, loaded_rot = load_follow_pose(args.follow_pose_file)
+            pose_rotate = loaded_rot
+            if loaded_pose:
+                driver.move_arm_to_pose(loaded_pose, duration_s=0.7)
+                print(f"[FOLLOW] Arm moved to follow_pose ({args.follow_pose_file})", flush=True)
+            else:
+                print("[FOLLOW] No follow_pose.json found; holding current arm pose", flush=True)
+            arm_in_follow_pose = True
+        elif mode != "person":
+            arm_in_follow_pose = False
+            pose_rotate = None
+
+        if capture is not None and capture_role != desired_role:
+            capture.release()
+            capture = None
+            capture_role = None
+            current_primary_idx = -1
+
         if capture is None:
-            cam_idx = _resolve_front_camera_index(args.camera)
-            cap = open_front_camera(cam_idx, width=cfg.frame_width, height=cfg.frame_height, fps=15)
+            cam_idx = _resolve_camera_index(desired_role, explicit_idx)
+            cam_fps = 10 if desired_role == "wrist" else 15
+            cap = open_camera(cam_idx, width=cfg.frame_width, height=cfg.frame_height, fps=cam_fps)
             if not cap.isOpened():
                 cap.release()
-                raise RuntimeError(f"无法打开摄像头 /dev/video{cam_idx}")
+                raise RuntimeError(f"无法打开 {desired_role} 摄像头 /dev/video{cam_idx}")
             capture = cap
-            print(f"[FOLLOW] Camera /dev/video{cam_idx} opened", flush=True)
+            capture_role = desired_role
+            current_primary_idx = cam_idx
+            primary_fail_count = 0
+            primary_lost_since = None
+            print(f"[FOLLOW] Camera role={desired_role} /dev/video{cam_idx} opened", flush=True)
+            if mode == "person" and args.aux_front_camera and desired_role == "wrist" and aux_capture is None:
+                try:
+                    _try_open_aux_front(cam_idx)
+                    last_aux_reopen = time.monotonic()
+                except Exception as exc:
+                    print(f"[FOLLOW] Aux front camera skipped: {exc}", flush=True)
         if need_npu and detector is None:
             detector = NpuPoseDetector(Path(args.model), Path(args.m1_vision_root))
             print(f"[FOLLOW] NPU YOLOv8n-pose ready: {args.model}", flush=True)
         return True
 
     period = 1.0 / max(args.rate, 1.0)
+    fwd_rad = math.radians(args.forward_angle_deg)
+    fwd_cos = math.cos(fwd_rad)
+    fwd_sin = math.sin(fwd_rad)
     frames_done = 0
     last_log = 0.0
     print(f"[FOLLOW] Service ready (mode={args.mode}, dry_run={args.dry_run})", flush=True)
+    print(f"[FOLLOW] Forward axis angle: {args.forward_angle_deg:.1f} deg (cos={fwd_cos:+.2f}, sin={fwd_sin:+.2f})", flush=True)
+    if args.mode == "voice" and args.keep_npu_warm and not args.dry_run:
+        vla_st = vla_cache.read()
+        if not (isinstance(vla_st, dict) and vla_st.get("state") in ("running", "loading")):
+            try:
+                t_w = time.monotonic()
+                detector = NpuPoseDetector(Path(args.model), Path(args.m1_vision_root))
+                print(
+                    f"[FOLLOW] Warm NPU YOLOv8n-pose ready in {(time.monotonic() - t_w)*1000:.0f} ms: {args.model}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[FOLLOW] Warm NPU preload skipped: {exc}", flush=True)
     write_json(status_path, {"mode": controller.mode, "active": False, "vx": 0.0, "omega": 0.0, "error": None})
 
     try:
@@ -795,45 +1074,153 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             _poll_voice_switch()
 
             if controller.mode == "idle":
+                if detector is not None:
+                    vla_st = vla_cache.read()
+                    if isinstance(vla_st, dict) and vla_st.get("state") in ("running", "loading"):
+                        detector.close()
+                        detector = None
+                        print("[FOLLOW] Released warm NPU detector for VLA", flush=True)
                 time.sleep(0.03)
                 continue
 
-            # 2. 按需打开硬件与 NPU
-            try:
-                if not _ensure_hw(need_npu=(controller.mode == "person")):
+            # 2. 按需打开硬件与 NPU（恢复期内跳过 _ensure_hw 以便执行自动重连）
+            if primary_lost_since is None:
+                try:
+                    if not _ensure_hw(controller.mode):
+                        controller.mode = "idle"
+                        _release_hw()
+                        continue
+                except Exception as exc:
+                    print(f"[FOLLOW] Hardware init error: {exc}", flush=True)
+                    send_esp_tts("视觉跟随启动失败")
+                    write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": str(exc)})
                     controller.mode = "idle"
                     _release_hw()
+                    if args.mode != "voice":
+                        break
                     continue
-            except Exception as exc:
-                print(f"[FOLLOW] Hardware init error: {exc}", flush=True)
-                send_esp_tts("视觉跟随启动失败")
-                write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": str(exc)})
-                controller.mode = "idle"
-                _release_hw()
-                if args.mode != "voice":
-                    break
-                continue
 
-            # 3. 读帧 + 推理 + 控制
-            ok, frame = capture.read()
+            # 3. 读帧 + 推理 + 控制（支持 USB 闪断/重新枚举自动重连）
+            if capture is not None:
+                ok, frame = capture.read()
+            else:
+                ok, frame = False, None
+
             if not ok or frame is None:
-                driver.send_velocity(0.0, 0.0, 0.0)
+                _safe_send_velocity(0.0, 0.0, 0.0)
+                primary_fail_count += 1
+                if capture is None or primary_fail_count >= 5:
+                    now_rec = time.monotonic()
+                    if primary_lost_since is None:
+                        primary_lost_since = now_rec
+                    desired_role = args.person_camera_role if controller.mode == "person" else args.laser_camera_role
+                    explicit_idx = (
+                        (args.person_camera if args.person_camera >= 0 else args.camera)
+                        if controller.mode == "person"
+                        else args.camera
+                    )
+                    if capture is not None:
+                        print(f"[FOLLOW] Primary camera ({capture_role or desired_role}) read failed; reopening...", flush=True)
+                        capture.release()
+                        capture = None
+                        primary_fail_count = 0
+                        if aux_capture is not None and aux_fail_count >= 2:
+                            aux_capture.release()
+                            aux_capture = None
+                            aux_fail_count = 0
+                    if now_rec - last_primary_reopen >= 1.0:
+                        last_primary_reopen = now_rec
+                        reopened = False
+                        try:
+                            cam_idx = _resolve_camera_index(desired_role, explicit_idx)
+                            cam_fps = 10 if desired_role == "wrist" else 15
+                            cap = open_camera(cam_idx, width=cfg.frame_width, height=cfg.frame_height, fps=cam_fps)
+                            if cap.isOpened():
+                                capture = cap
+                                capture_role = desired_role
+                                current_primary_idx = cam_idx
+                                primary_fail_count = 0
+                                primary_lost_since = None
+                                last_aux_reopen = 0.0
+                                reopened = True
+                                print(f"[FOLLOW] Primary camera ({desired_role}) recovered on /dev/video{cam_idx}", flush=True)
+                            else:
+                                cap.release()
+                        except Exception as exc:
+                            print(f"[FOLLOW] Primary camera reopen failed: {exc}", flush=True)
+                        if not reopened and primary_lost_since is not None and (now_rec - primary_lost_since) >= 8.0:
+                            err_msg = f"Primary camera ({desired_role}) lost for >8s"
+                            print(f"[FOLLOW] {err_msg}; stopping follow", flush=True)
+                            send_esp_tts("摄像头断开，跟随已停止")
+                            write_json(status_path, {"mode": "idle", "active": False, "vx": 0.0, "omega": 0.0, "error": err_msg})
+                            controller.mode = "idle"
+                            _release_hw()
+                            if args.mode != "voice":
+                                break
                 time.sleep(0.05)
                 continue
+
+            primary_fail_count = 0
+            primary_lost_since = None
 
             now = time.monotonic()
             target_found = False
             alert = None
+            log_extra = ""
             if controller.mode == "person":
+                rot = pose_rotate if pose_rotate is not None else args.person_rotate
+                if rot != 0:
+                    frame = rotate_frame(frame, rot)
+                cfg.frame_height, cfg.frame_width = frame.shape[:2]
                 dets = detector.detect(frame)
+                aux_dets: list[PersonBox] = []
+                if aux_capture is not None:
+                    ok_f, frame_f = aux_capture.read()
+                    if ok_f and frame_f is not None:
+                        aux_fail_count = 0
+                        if frame_f.shape[:2] != frame.shape[:2]:
+                            frame_f = cv2.resize(frame_f, (cfg.frame_width, cfg.frame_height))
+                        aux_dets = detector.detect(frame_f)
+                    else:
+                        aux_fail_count += 1
+                        if aux_fail_count >= 5:
+                            print("[FOLLOW] Aux front camera read failed; will auto-reopen", flush=True)
+                            aux_capture.release()
+                            aux_capture = None
+                            aux_fail_count = 0
+                            last_aux_reopen = time.monotonic()
+                elif args.aux_front_camera and capture_role == "wrist" and (time.monotonic() - last_aux_reopen) >= 2.5:
+                    last_aux_reopen = time.monotonic()
+                    try:
+                        _try_open_aux_front(current_primary_idx)
+                    except Exception as exc:
+                        print(f"[FOLLOW] Aux front camera reopen skipped: {exc}", flush=True)
+                cam_src = "wrist" if dets else "none"
+                if aux_capture is not None:
+                    dets, front_err_bias, cam_src = fuse_person_detections(
+                        dets,
+                        aux_dets,
+                        cfg.frame_width,
+                        cfg.frame_height,
+                        front_err_bias=front_err_bias,
+                        prev_target=controller.prev_target,
+                    )
                 vx, omega, locked, alert = controller.step_person(dets, now)
                 target_found = locked is not None
+                if locked is not None:
+                    half_w = 0.5 * cfg.frame_width
+                    err_x = (half_w - locked.cx) / max(half_w, 1.0)
+                    h_ratio = locked.height / max(cfg.frame_height, 1.0)
+                    log_extra = f" cam={cam_src} bias={front_err_bias:+.2f} err_x={err_x:+.2f} h={h_ratio:.2f}"
+                else:
+                    log_extra = f" cam={cam_src} bias={front_err_bias:+.2f}"
             else:
+                cfg.frame_height, cfg.frame_width = frame.shape[:2]
                 spot = detect_laser_spot(frame)
                 vx, omega, locked_spot, alert = controller.step_laser(spot, now)
                 target_found = locked_spot is not None
 
-            driver.send_velocity(vx, 0.0, omega)
+            _safe_send_velocity(vx * fwd_cos, vx * fwd_sin, omega)
             if alert:
                 send_esp_tts(alert)
 
@@ -841,8 +1228,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if now - last_log >= 0.5:
                 dt_ms = (time.monotonic() - t0) * 1000.0
                 print(
-                    f"[FOLLOW] mode={controller.mode} found={target_found} "
-                    f"vx={vx:+.3f} m/s omega={omega:+.1f} deg/s ({dt_ms:.1f} ms)",
+                    f"[FOLLOW] mode={controller.mode} found={target_found}"
+                    f"{log_extra} vx={vx:+.3f} m/s omega={omega:+.1f} deg/s ({dt_ms:.1f} ms)",
                     flush=True,
                 )
                 write_json(
@@ -850,6 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     {
                         "mode": controller.mode,
                         "active": True,
+                        "camera_role": capture_role,
                         "target_found": target_found,
                         "vx": round(vx, 4),
                         "omega": round(omega, 2),

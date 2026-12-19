@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "voice_control"))
 
-from atlas_visual_follow import FollowController
+from atlas_visual_follow import FollowController, PersonBox, fuse_person_detections
 from atlas_voice_executor import (
     DEFAULT_FOLD_POSE,
     DEFAULT_HOME_POSE,
@@ -22,6 +22,7 @@ from atlas_voice_logic import (
     build_status_report,
     execute_demo_shortcut,
     match_bridge_shortcut,
+    match_phonetic_command,
 )
 from so101_lekiwi_control import make_robot_config
 from voice_control.asr_engine import AsrPipeline, VadSegmenter
@@ -231,12 +232,13 @@ def test_voice_executor_boot_arm_ops_and_battery(tmp_path):
     st = json.loads((tmp_path / "arm_status.json").read_text(encoding="utf-8"))
     assert st["state"] == "placed"
 
-    # query_battery
-    driver.voltage = 10.5
+    # query_battery (5-7.4V servo supply: <5.4V low warning, 6.8V normal)
+    driver.voltage = 5.2
     ctrl.handle_command({"ok": True, "task_id": "query_battery"})
     st = json.loads((tmp_path / "arm_status.json").read_text(encoding="utf-8"))
     assert st["event"] == "battery_report"
-    assert "10.5伏" in st["speech"] and "偏低" in st["speech"]
+    assert "5.2伏" in st["speech"] and "偏低" in st["speech"]
+    assert "6.8伏" in format_battery_speech(6.8) and "正常" in format_battery_speech(6.8)
     assert "未检测" in format_battery_speech(None)
 
     # Error speech when hardware missing during command
@@ -465,3 +467,104 @@ def test_esp_text_speaker_echo_gate_and_torque_preserving_connect(tmp_path):
     r_off = FakeRobot(0)
     drv._connect_preserving_torque(r_off)
     assert r_off.configured is True
+
+
+def test_phonetic_command_matching_real_asr_slips():
+    positives = [
+        ("机械碧谢丽", "arm_relax", {}),
+        ("机械闭血力", "arm_relax", {}),
+        ("界碧上利", "arm_enable", {}),
+        ("机械必上力", "arm_enable", {}),
+        ("归为机械臂归为", "arm_reset", {}),
+        ("手臂归微", "arm_reset", {}),
+        ("收洗手臂", "arm_fold", {}),
+        ("等我走", "follow_start", {}),
+        ("抓起固体胶", "grasp", {"object": "gluestick"}),
+    ]
+    for phrase, expected_tid, expected_params in positives:
+        hit = match_phonetic_command(phrase)
+        assert hit is not None, f"expected phonetic match for {phrase!r}"
+        assert hit["ok"] is True
+        assert hit["source"] == "phonetic"
+        assert hit["task_id"] == expected_tid, f"{phrase!r} -> {hit['task_id']} != {expected_tid}"
+        assert hit["params"] == expected_params
+
+    for neg in ("你好", "谢谢", "今天天气真好", "不要卸力", "别归位"):
+        assert match_phonetic_command(neg) is None, f"unexpected match for {neg!r}"
+
+
+def test_fuse_person_detections_dual_camera():
+    # Wrist target slightly left (cx=280, err_x=+0.125, h=200);
+    # Front/bottom target shifted right due to ~10 deg mounting offset (cx=360, err_x=-0.125, h=280).
+    wrist = [PersonBox(230, 100, 330, 300, 0.88)]
+    front = [PersonBox(310, 80, 410, 360, 0.82)]
+    fused, bias, src = fuse_person_detections(wrist, front, 640, 480, front_err_bias=0.0, bias_alpha=0.2)
+    assert src == "both"
+    assert len(fused) == 1
+    assert bias > 0.0  # Learns positive offset wrist_err_x - front_err_x = +0.25
+    assert abs(fused[0].height - 200.0) < 1e-6  # Primary wrist camera height sets distance scale
+
+    # Fallback to front camera only: shifts cx horizontally using learned bias.
+    fallback, bias2, src2 = fuse_person_detections([], front, 640, 480, front_err_bias=0.25)
+    assert src2 == "front"
+    assert bias2 == 0.25
+    assert fallback[0].cx < 360.0  # Shifted toward wrist frame center (280)
+
+    fused_none, _, src3 = fuse_person_detections([], [], 640, 480, front_err_bias=0.25)
+    assert src3 == "none" and fused_none == []
+
+
+def test_stop_shortcuts_and_asr_pipeline_vad_reset_and_reason():
+    for phrase in ("停", "先停", "停一下", "等一下", "暂停一下", "别跟", "别跟了", "别跟着了"):
+        hit = match_bridge_shortcut(phrase)
+        assert hit is not None and hit["task_id"] == "stop_all", phrase
+
+    class DummyKws:
+        def feed(self, _samples):
+            return "你好小车"
+
+    class DummyAsr:
+        sample_rate = 16000
+
+        def new_stream(self):
+            return {}
+
+        def accept(self, _s, _x):
+            pass
+
+        def decode(self, _s):
+            pass
+
+        def partial_text(self, _s):
+            return "停一下"
+
+        def finalize(self, _s):
+            return "停一下"
+
+    class ResettableVad:
+        available = True
+
+        def __init__(self):
+            self.flushed = 0
+            self.reset_calls = 0
+
+        def flush(self):
+            self.flushed += 1
+            return []
+
+        def reset(self):
+            self.reset_calls += 1
+
+        def feed(self, _s):
+            return []
+
+        def is_speech_detected(self):
+            return False
+
+    vad = ResettableVad()
+    pipe = AsrPipeline(DummyKws(), DummyAsr(), vad=vad, post_speech_silence_sec=0.05)
+    pipe.feed(np.zeros(960, dtype=np.float32))
+    assert vad.reset_calls == 1
+    evs = pipe.feed(np.zeros(960, dtype=np.float32))
+    assert {"type": "final", "text": "停一下"} in evs
+    assert pipe.last_finalize_reason == "vad_silence"
